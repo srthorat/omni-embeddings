@@ -35,6 +35,25 @@ bge-m3 uses no query/passage prefixes. `input_type` is accepted (`query` or `pas
 | Memory | ~1.5 GB resident |
 | Binary | 34 MB (the model file is separate, 568 MB) |
 
+### One core, against Hugging Face TEI 1.10 running the same int8 file
+
+One CPU core (Docker on an Apple M1 Pro, container pinned to one core), every text unique unless stated. Two rounds each.
+
+| | Omni-Embeddings | TEI 1.10 |
+|---|---|---|
+| New query, one at a time (median) | 51–58 ms | 50–53 ms |
+| New queries, 4 callers at once | 19 /s | 19–21 /s |
+| New passages (~90 words), batches of 24 | 2.4 /s | 2.6 /s |
+| A question asked while a bulk indexing job is running (median / p95) | 0.28 s / 0.31 s | 3.1–3.7 s / 3.4–4.2 s |
+| The same, with `--fast-lane` (1.8 GB of memory) | 0.07 s / 0.09 s | |
+| Passages indexed meanwhile | 2.1 /s (1.9 /s with `--fast-lane`) | 2.0–2.4 /s |
+| The same query again | 1.6–2.1 ms | 36 ms |
+| The same texts again after a restart (with `--cache-file`) | 1.7 ms a query | recomputed |
+| Memory | 1.2–1.5 GB (1.8 GB with `--fast-lane`) | 10.1 GB |
+| Start-up to ready | 2–3 s | about 14 min |
+
+For a text neither server has seen, both run the same model file on ONNX Runtime and take the same time (about 52 ms inside either server). Omni is ahead where it does less work or orders it better: repeated text (cache), restarts (cache file), and questions that arrive while documents are being indexed (one text at a time, shortest first, where TEI serves padded batches in arrival order; with `--fast-lane` the question runs beside the document on a second copy of the model, whose thread has priority). Vectors from the two servers differ slightly (cosine about 0.99) because they bundle different ONNX Runtime versions; index and query with the same server.
+
 Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hinglish: top-1 70%, top-3 95%, top-5 98%. Against the fp32 PyTorch reference, int8 vectors have cosine ≥ 0.98.
 
 ## Options
@@ -47,12 +66,21 @@ Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hi
 | `--api-key` / `OMNI_API_KEY` | none | bearer token required on every route except `/health` |
 | `--threads` / `OMNI_THREADS` | all cores | ONNX Runtime threads |
 | `--max-batch-tokens` / `MAX_BATCH_TOKENS` | 8192 | most padded tokens run through the model at once |
-| `--max-batch-size`, `--max-wait-ms` | 64, 3 | how texts arriving together are grouped |
+| `--max-batch-size` / `MAX_BATCH_SIZE` | 64 | most texts in one batch |
+| `--batch` / `OMNI_BATCH` | off | off: texts run one at a time, shortest first, so a question is not kept behind a long document and a vector never depends on what it was batched with. on: texts waiting together run as one padded batch (may help with many cores) |
+| `--max-starve-ms` / `OMNI_MAX_STARVE_MS` | 10000 | without `--batch`: a text that has waited this long goes next whatever its length |
+| `--max-wait-ms` / `OMNI_MAX_WAIT_MS` | 0 | with `--batch`: extra wait for more texts before a batch starts |
+| `--fast-lane` / `OMNI_FAST_LANE` | off | load a second copy of the model for short texts, so a question runs beside a long document instead of waiting for it. About 0.6 GB more memory. Not used with `--batch` |
+| `--fast-lane-bytes` / `OMNI_FAST_LANE_BYTES` | 400 | with `--fast-lane`: texts up to this many bytes may use it |
 | `--queue-depth` / `OMNI_QUEUE_DEPTH` | 1024 | texts allowed to wait; more are refused with 503 |
 | `--workers` / `OMNI_WORKERS` | 1 | batches computed at once |
 | `--request-timeout-secs` | 120 | slower requests get 504 |
 | `--shutdown-grace-secs` | 20 | time running requests get to finish on shutdown |
-| `--cache-size` / `OMNI_CACHE_SIZE` | 100000 | cached results |
+| `--cache-size` / `OMNI_CACHE_SIZE` | 100000 | cached results (about 4 KB each) |
+| `--cache-ttl-secs` / `OMNI_CACHE_TTL_SECS` | 0 | seconds an unused result is kept. 0: until the cache is full |
+| `--cache-file` / `OMNI_CACHE_FILE` | none | keep cached results in this file, so a restart or a re-index of unchanged text costs nothing |
+| `--warm-file` / `OMNI_WARM_FILE` | none | text file, one text per line (common questions), embedded at start-up |
+| `--cache-loose-match` / `OMNI_CACHE_LOOSE_MATCH` | off | cache: texts that differ only in case, spacing or end punctuation share one entry. The answer is the vector of the wording seen first: a close approximation, not exact |
 | `--max-inputs` | 256 | inputs per request |
 
 ## API
@@ -62,7 +90,9 @@ Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hi
 - `GET /models`, `GET /v1/models` — the model served.
 - `GET /health` — 200 `ready`, or 503 with the reason.
 
-A text longer than 8192 tokens is a **413** unless `truncate` is true.
+A text longer than 8192 tokens is a **413** unless `truncate` is true. The message names which input of the request it was; other requests batched with it are not affected.
+
+The cache is keyed by the text without surrounding whitespace. It answers only an identical text: a reworded question is a new computation.
 
 | Status | Meaning |
 |---|---|

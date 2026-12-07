@@ -35,8 +35,26 @@ struct Args {
     max_batch_tokens: usize,
     #[arg(long, env = "MAX_BATCH_SIZE", default_value_t = 64)]
     max_batch_size: usize,
-    #[arg(long, env = "OMNI_MAX_WAIT_MS", default_value_t = 3)]
+    /// Run texts that wait together as one padded batch. Off by default: texts run one at a time, shortest first, so a
+    /// question is not kept behind a long document and a vector never depends on its batch.
+    #[arg(long, env = "OMNI_BATCH")]
+    batch: bool,
+    /// With --batch: extra milliseconds to wait for more texts before starting a batch.
+    #[arg(long, env = "OMNI_MAX_WAIT_MS", default_value_t = 0)]
     max_wait_ms: u64,
+    /// Without --batch: milliseconds a text may be overtaken by shorter ones before it goes next.
+    #[arg(long, env = "OMNI_MAX_STARVE_MS", default_value_t = 10_000)]
+    max_starve_ms: u64,
+    /// Load a second copy of the model for short texts, so a question runs beside a long document instead of waiting for
+    /// it. Costs about 0.6 GB more memory. Not used with --batch.
+    #[arg(long, env = "OMNI_FAST_LANE")]
+    fast_lane: bool,
+    /// With --fast-lane: texts of at most this many bytes may use it.
+    #[arg(long, env = "OMNI_FAST_LANE_BYTES", default_value_t = 400)]
+    fast_lane_bytes: usize,
+    /// Cache: treat texts that differ only in case, spacing or end punctuation as the same text (an approximation).
+    #[arg(long, env = "OMNI_CACHE_LOOSE_MATCH")]
+    cache_loose_match: bool,
     /// Texts allowed to wait for a batch before new ones are refused with 503.
     #[arg(long, env = "OMNI_QUEUE_DEPTH", default_value_t = 1024)]
     queue_depth: usize,
@@ -45,6 +63,15 @@ struct Args {
     workers: usize,
     #[arg(long, env = "OMNI_CACHE_SIZE", default_value_t = 100_000)]
     cache_size: u64,
+    /// Seconds an unused cached result is kept. 0: until the cache is full.
+    #[arg(long, env = "OMNI_CACHE_TTL_SECS", default_value_t = 0)]
+    cache_ttl_secs: u64,
+    /// Keep cached results in this file, so they survive a restart.
+    #[arg(long, env = "OMNI_CACHE_FILE")]
+    cache_file: Option<PathBuf>,
+    /// A text file with one text per line (common questions) to embed at start-up, so the first caller gets a cached answer.
+    #[arg(long, env = "OMNI_WARM_FILE")]
+    warm_file: Option<PathBuf>,
     /// Require `Authorization: Bearer <key>` on every route except /health.
     #[arg(long, env = "OMNI_API_KEY")]
     api_key: Option<String>,
@@ -115,9 +142,9 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let files = ensure_model_files(&args.model_dir, args.offline).await?;
     let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     tracing::info!("loading the model with {threads} threads");
-    let (bt, w) = (args.max_batch_tokens, args.workers);
+    let (bt, w, fl) = (args.max_batch_tokens, args.workers, args.fast_lane && !args.batch);
     // loading also runs a self-test embedding: a model that loads but gives bad vectors stops the server here
-    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, w)).await??;
+    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, w, fl)).await??;
     let backend: Arc<dyn Backend> = Arc::new(backend);
     tracing::info!("serving {} — {}", backend.spec().id, backend.describe());
 
@@ -127,12 +154,44 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
             max_inputs_per_request: args.max_inputs,
             max_batch_size: args.max_batch_size,
             max_wait: Duration::from_millis(args.max_wait_ms),
+            workers: args.workers,
+            batch: args.batch,
+            max_starve: Duration::from_millis(args.max_starve_ms),
+            cache_loose: args.cache_loose_match,
+            fast_lane_bytes: args.fast_lane_bytes,
             queue_depth: args.queue_depth,
             request_timeout: Duration::from_secs(args.request_timeout_secs),
             cache_capacity: args.cache_size,
+            cache_ttl_secs: args.cache_ttl_secs,
             ..Default::default()
         },
     ));
+    if let Some(path) = args.cache_file.clone() {
+        let loaded = engine.batcher.cache.restore(path.clone(), omni_embeddings::download::MODEL.sha256, engine.spec().dimension).await;
+        tracing::info!("cache file {}: {loaded} results loaded", path.display());
+    }
+    if let Some(path) = args.warm_file.clone() {
+        // in the background: the server answers while the common questions are being embedded
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let text = match tokio::fs::read_to_string(&path).await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!("cannot read the warm file {}: {e}", path.display());
+                    return;
+                }
+            };
+            let lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+            let mut done = 0usize;
+            for chunk in lines.chunks(16) {
+                match engine.embed(chunk.to_vec(), None, true, true).await {
+                    Ok(_) => done += chunk.len(),
+                    Err(e) => tracing::warn!("warm file: {e}"),
+                }
+            }
+            tracing::info!("warm file {}: {done} of {} texts are in the cache", path.display(), lines.len());
+        });
+    }
     if args.api_key.is_none() && !["127.0.0.1", "localhost", "::1"].contains(&args.host.as_str()) {
         tracing::warn!("listening on {} without OMNI_API_KEY: anyone who can reach this port can use the server", args.host);
     }

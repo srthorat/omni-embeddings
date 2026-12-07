@@ -11,7 +11,17 @@ pub struct EngineConfig {
     pub max_chars_per_input: usize,
     pub max_batch_size: usize,
     pub max_wait: Duration,
+    /// Batches the model may run at the same time.
+    pub workers: usize,
     pub queue_depth: usize,
+    /// Run texts that wait together as one padded batch instead of one at a time.
+    pub batch: bool,
+    /// One-at-a-time mode: how long a text may be overtaken by shorter ones.
+    pub max_starve: Duration,
+    /// Cache: ignore case, spacing and end punctuation when matching.
+    pub cache_loose: bool,
+    /// With a fast lane: texts of at most this many bytes may use it.
+    pub fast_lane_bytes: usize,
     pub request_timeout: Duration,
     pub cache_capacity: u64,
     pub cache_ttl_secs: u64,
@@ -23,11 +33,16 @@ impl Default for EngineConfig {
             max_inputs_per_request: 256,
             max_chars_per_input: 200_000,
             max_batch_size: 64,
-            max_wait: Duration::from_millis(3),
+            max_wait: Duration::ZERO,
+            workers: 1,
             queue_depth: 1024,
+            batch: false,
+            max_starve: Duration::from_secs(10),
+            cache_loose: false,
+            fast_lane_bytes: 400,
             request_timeout: Duration::from_secs(120),
             cache_capacity: 100_000,
-            cache_ttl_secs: 3600,
+            cache_ttl_secs: 0,
         }
     }
 }
@@ -49,6 +64,11 @@ impl Engine {
         let batch = BatchConfig {
             max_batch_size: cfg.max_batch_size,
             max_wait: cfg.max_wait,
+            concurrency: cfg.workers,
+            batch: cfg.batch,
+            max_starve: cfg.max_starve,
+            cache_loose: cfg.cache_loose,
+            fast_lane_bytes: cfg.fast_lane_bytes,
             queue_depth: cfg.queue_depth,
             cache_capacity: cfg.cache_capacity,
             cache_ttl_secs: cfg.cache_ttl_secs,
@@ -84,7 +104,12 @@ impl Engine {
             }
         }
         self.spec().check_dimensions(dimensions)?;
-        let work = futures::future::try_join_all(texts.into_iter().map(|t| self.batcher.submit(t, truncate)));
+        let work = futures::future::try_join_all(texts.into_iter().enumerate().map(|(i, t)| async move {
+            self.batcher.submit(t, truncate).await.map_err(|e| match e {
+                EmbedError::TooLong(why) => EmbedError::TooLong(format!("input {i}: {why}")),
+                other => other,
+            })
+        }));
         let results = tokio::time::timeout(self.cfg.request_timeout, work)
             .await
             .map_err(|_| EmbedError::Timeout(self.cfg.request_timeout.as_secs()))??;

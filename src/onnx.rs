@@ -27,7 +27,8 @@ pub enum LoadError {
 struct Inner {
     _env: ort::environment::Environment,
     spec: ModelSpec,
-    session: Mutex<Session>,
+    /// One loaded copy of the model per lane. A copy runs one batch at a time.
+    sessions: Vec<Mutex<Session>>,
     /// Truncates to the model's context.
     tok_truncating: Tokenizer,
     /// Never truncates; lets the server refuse an input that is too long instead.
@@ -41,8 +42,18 @@ struct Inner {
 
 /// bge-m3 (int8) running on ONNX Runtime inside this process. Texts are sorted by length and run in padded groups, so a short text
 /// is not padded to a long one. Pooling is the first token (CLS), as the model requires.
+/// One request to a lane's thread.
+struct Job {
+    texts: Vec<String>,
+    truncate: bool,
+    reply: tokio::sync::oneshot::Sender<Result<Vec<Result<Embedded, EmbedError>>, EmbedError>>,
+}
+
 pub struct OnnxBackend {
     inner: Arc<Inner>,
+    /// One thread per lane does that lane's inference. With a fast lane, the main lane's thread runs at a lower priority,
+    /// so on a single core a question gets most of the CPU while a document is being embedded.
+    lanes: Vec<std::sync::mpsc::Sender<Job>>,
     /// One batch at a time by default: a batch already uses every core.
     gate: Arc<Semaphore>,
 }
@@ -52,13 +63,23 @@ fn read_json(path: &std::path::Path) -> Result<serde_json::Value, LoadError> {
     serde_json::from_slice(&bytes).map_err(|e| LoadError::Read { file: path.display().to_string(), reason: format!("not valid JSON: {e}") })
 }
 
+/// Make the calling thread yield to threads of normal priority. On Linux `nice` applies to the calling thread only.
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `nice` takes no pointers and only changes this thread's scheduling priority.
+    unsafe {
+        libc::nice(10);
+    }
+}
+
 fn rt<E: std::fmt::Display>(e: E) -> LoadError {
     LoadError::Runtime(e.to_string())
 }
 
 impl OnnxBackend {
     /// Load the model and prove it works by embedding a test text. Any problem is an error here, so the server never starts half-working.
-    pub fn load(files: &ModelFiles, threads: usize, max_batch_tokens: usize, workers: usize) -> Result<Self, LoadError> {
+    /// `fast_lane` loads a second copy of the model (about 0.6 GB more memory) so a short text can run beside a long one.
+    pub fn load(files: &ModelFiles, threads: usize, max_batch_tokens: usize, workers: usize, fast_lane: bool) -> Result<Self, LoadError> {
         let cfg = read_json(&files.config)?;
         if cfg["model_type"].as_str() != Some("xlm-roberta") || cfg["hidden_size"].as_u64() != Some(DIMENSION as u64) {
             return Err(LoadError::Model(format!("config.json is not bge-m3 (model_type {:?}, hidden_size {:?})", cfg["model_type"], cfg["hidden_size"])));
@@ -81,16 +102,19 @@ impl OnnxBackend {
 
         // one ONNX Runtime environment per process; it lives as long as the backend
         let env = ort::environment::init().with_name("omni-embeddings").build().map_err(rt)?;
-        let session = Session::builder(&env)
-            .map_err(rt)?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(rt)?
-            .with_intra_threads(threads.max(1))
-            .map_err(rt)?
-            .with_inter_threads(1)
-            .map_err(rt)?
-            .commit_from_file(&files.model)
-            .map_err(|e| LoadError::Read { file: files.model.display().to_string(), reason: e.to_string() })?;
+        let open = || -> Result<Session, LoadError> {
+            Session::builder(&env)
+                .map_err(rt)?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(rt)?
+                .with_intra_threads(threads.max(1))
+                .map_err(rt)?
+                .with_inter_threads(1)
+                .map_err(rt)?
+                .commit_from_file(&files.model)
+                .map_err(|e| LoadError::Read { file: files.model.display().to_string(), reason: e.to_string() })
+        };
+        let session = open()?;
 
         let has_input = |n: &str| session.inputs().iter().any(|i| i.name() == n);
         if !has_input("input_ids") || !has_input("attention_mask") {
@@ -100,22 +124,49 @@ impl OnnxBackend {
             return Err(LoadError::Model("the model has no last_hidden_state output".into()));
         }
 
+        let mut sessions = vec![Mutex::new(session)];
+        if fast_lane {
+            sessions.push(Mutex::new(open()?));
+        }
         let spec = ModelSpec { id: MODEL_ID.to_string(), dimension: DIMENSION, max_tokens };
-        let backend = Self {
-            inner: Arc::new(Inner { _env: env, spec, session: Mutex::new(session), tok_truncating, tok_plain, pad_id, max_batch_tokens: max_batch_tokens.max(64), failed: AtomicBool::new(false) }),
-            gate: Arc::new(Semaphore::new(workers.max(1))),
-        };
+        let inner = Arc::new(Inner { _env: env, spec, sessions, tok_truncating, tok_plain, pad_id, max_batch_tokens: max_batch_tokens.max(64), failed: AtomicBool::new(false) });
+        let mut backend = Self { inner: inner.clone(), lanes: Vec::new(), gate: Arc::new(Semaphore::new(workers.max(1))) };
         backend.self_test()?;
+        let count = inner.sessions.len();
+        for lane in 0..count {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let inner = inner.clone();
+            std::thread::Builder::new()
+                .name(format!("omni-lane-{lane}"))
+                .spawn(move || {
+                    if lane == 0 && count > 1 {
+                        lower_priority();
+                    }
+                    while let Ok(job) = rx.recv() {
+                        // a panic anywhere in the run becomes an error for this request and marks the backend failed
+                        let result = catch_unwind(AssertUnwindSafe(|| inner.run(lane, &job.texts, job.truncate))).unwrap_or_else(|_| {
+                            inner.failed.store(true, Ordering::SeqCst);
+                            Err(EmbedError::Backend("inference crashed; the server is restarting".into()))
+                        });
+                        let _ = job.reply.send(result);
+                    }
+                })
+                .map_err(|e| LoadError::Runtime(format!("cannot start the inference thread: {e}")))?;
+            backend.lanes.push(tx);
+        }
         Ok(backend)
     }
 
     /// Embed a fixed text and check the answer is a usable vector: right size, finite, not all zero.
     fn self_test(&self) -> Result<(), LoadError> {
-        let out = self.inner.run(&["self test".to_string()], true).map_err(|e| LoadError::SelfTest(e.to_string()))?;
-        let v = &out.first().ok_or_else(|| LoadError::SelfTest("no vector returned".into()))?.vector;
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if v.len() != DIMENSION || !norm.is_finite() || norm < 1e-3 {
-            return Err(LoadError::SelfTest(format!("got {} values with norm {norm}", v.len())));
+        for lane in 0..self.inner.sessions.len() {
+            let out = self.inner.run(lane, &["self test".to_string()], true).map_err(|e| LoadError::SelfTest(e.to_string()))?;
+            let first = out.first().ok_or_else(|| LoadError::SelfTest("no vector returned".into()))?;
+            let v = &first.as_ref().map_err(|e| LoadError::SelfTest(e.to_string()))?.vector;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if v.len() != DIMENSION || !norm.is_finite() || norm < 1e-3 {
+                return Err(LoadError::SelfTest(format!("got {} values with norm {norm}", v.len())));
+            }
         }
         Ok(())
     }
@@ -127,26 +178,29 @@ impl OnnxBackend {
 }
 
 impl Inner {
-    fn run(&self, texts: &[String], truncate: bool) -> Result<Vec<Embedded>, EmbedError> {
+    fn run(&self, lane: usize, texts: &[String], truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
         let cleaned: Vec<&str> = texts.iter().map(|t| clean(t)).collect();
         let tok = if truncate { &self.tok_truncating } else { &self.tok_plain };
         let encs = tok.encode_batch(cleaned, true).map_err(|e| EmbedError::Backend(format!("tokenizer: {e}")))?;
         let ids: Vec<&[u32]> = encs.iter().map(|e| e.get_ids()).collect();
+        let mut out: Vec<Option<Result<Embedded, EmbedError>>> = (0..ids.len()).map(|_| None).collect();
+        // A text that is too long is refused on its own: the batch may hold other callers' texts, which must still be embedded.
         if !truncate {
-            if let Some(i) = ids.iter().position(|v| v.len() > self.spec.max_tokens) {
-                return Err(EmbedError::TooLong(format!(
-                    "input {i} is {} tokens; {} accepts at most {} (send truncate=true to cut it)",
-                    ids[i].len(),
-                    self.spec.id,
-                    self.spec.max_tokens
-                )));
+            for (i, v) in ids.iter().enumerate() {
+                if v.len() > self.spec.max_tokens {
+                    out[i] = Some(Err(EmbedError::TooLong(format!(
+                        "the text is {} tokens; {} accepts at most {} (send truncate=true to cut it)",
+                        v.len(),
+                        self.spec.id,
+                        self.spec.max_tokens
+                    ))));
+                }
             }
         }
 
         // longest first, so each group is padded only to its own longest text
-        let mut order: Vec<usize> = (0..ids.len()).collect();
+        let mut order: Vec<usize> = (0..ids.len()).filter(|&i| out[i].is_none()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(ids[i].len()));
-        let mut out: Vec<Option<Embedded>> = (0..ids.len()).map(|_| None).collect();
         let mut start = 0;
         while start < order.len() {
             let longest = ids[order[start]].len().max(1);
@@ -156,16 +210,16 @@ impl Inner {
             }
             let group = &order[start..end];
             let seqs: Vec<&[u32]> = group.iter().map(|&i| ids[i]).collect();
-            let vectors = self.forward(&seqs, longest)?;
+            let vectors = self.forward(lane, &seqs, longest)?;
             for (&i, v) in group.iter().zip(vectors) {
-                out[i] = Some(Embedded { vector: v, tokens: ids[i].len() });
+                out[i] = Some(Ok(Embedded { vector: v, tokens: ids[i].len(), truncated: !encs[i].get_overflowing().is_empty() }));
             }
             start = end;
         }
         out.into_iter().map(|o| o.ok_or_else(|| EmbedError::Backend("internal error: a text was not embedded".into()))).collect()
     }
 
-    fn forward(&self, seqs: &[&[u32]], len: usize) -> Result<Vec<Vec<f32>>, EmbedError> {
+    fn forward(&self, lane: usize, seqs: &[&[u32]], len: usize) -> Result<Vec<Vec<f32>>, EmbedError> {
         let b = seqs.len();
         let mut flat: Vec<i64> = Vec::with_capacity(b * len);
         let mut mask: Vec<i64> = Vec::with_capacity(b * len);
@@ -182,7 +236,8 @@ impl Inner {
         // A panic inside the runtime must not take the process down mid-request or leave callers waiting: it becomes an error,
         // and the backend is marked failed so the server stops and its supervisor restarts it with a clean runtime.
         let guarded = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<Vec<f32>>, EmbedError> {
-            let mut session = self.session.lock().map_err(|_| EmbedError::Backend("model session is unusable after an earlier failure".into()))?;
+            let slot = self.sessions.get(lane).or_else(|| self.sessions.first()).ok_or_else(|| EmbedError::Backend("no model is loaded".into()))?;
+            let mut session = slot.lock().map_err(|_| EmbedError::Backend("model session is unusable after an earlier failure".into()))?;
             let outputs = session
                 .run(ort::inputs!["input_ids" => input_ids, "attention_mask" => attention])
                 .map_err(|e| EmbedError::Backend(format!("onnx runtime: {e}")))?;
@@ -223,18 +278,32 @@ impl Backend for OnnxBackend {
         &self.inner.spec
     }
 
-    async fn embed(&self, texts: Vec<String>, truncate: bool) -> Result<Vec<Embedded>, EmbedError> {
+    async fn embed(&self, texts: Vec<String>, truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
+        self.embed_in_lane(0, texts, truncate).await
+    }
+
+    fn lanes(&self) -> usize {
+        self.inner.sessions.len()
+    }
+
+    async fn embed_in_lane(&self, lane: usize, texts: Vec<String>, truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
         if self.has_failed() {
             return Err(EmbedError::Unavailable("the model failed and the server is restarting".into()));
         }
-        let _permit = self.gate.clone().acquire_owned().await.map_err(|_| EmbedError::Unavailable("server is shutting down".into()))?;
-        let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || inner.run(&texts, truncate))
-            .await
-            .map_err(|e| {
-                self.inner.failed.store(true, Ordering::SeqCst);
-                EmbedError::Backend(format!("inference task failed: {e}"))
-            })?
+        // the main lane takes `workers` batches at a time; the fast lane has its own copy of the model and does not queue behind it
+        let _permit = if lane == 0 {
+            Some(self.gate.clone().acquire_owned().await.map_err(|_| EmbedError::Unavailable("server is shutting down".into()))?)
+        } else {
+            None
+        };
+        let sender = self.lanes.get(lane).or_else(|| self.lanes.first()).ok_or_else(|| EmbedError::Unavailable("the model is not loaded".into()))?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let stopped = || {
+            self.inner.failed.store(true, Ordering::SeqCst);
+            EmbedError::Backend("the inference thread has stopped".into())
+        };
+        sender.send(Job { texts, truncate, reply }).map_err(|_| stopped())?;
+        answer.await.map_err(|_| stopped())?
     }
 
     async fn ready(&self) -> Result<(), EmbedError> {
@@ -246,6 +315,7 @@ impl Backend for OnnxBackend {
     }
 
     fn describe(&self) -> String {
-        format!("{} int8 on ONNX Runtime, {} dimensions, CLS pooling", MODEL_ID, DIMENSION)
+        let lane = if self.inner.sessions.len() > 1 { ", with a fast lane for short texts" } else { "" };
+        format!("{} int8 on ONNX Runtime, {} dimensions, CLS pooling{lane}", MODEL_ID, DIMENSION)
     }
 }

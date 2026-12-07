@@ -34,7 +34,6 @@ impl Default for RouterConfig {
 pub fn create_router(engine: Arc<Engine>, cfg: RouterConfig) -> Router {
     let state = AppState { engine, api_key: cfg.api_key.map(|k| k.into()) };
     Router::new()
-        .route("/health", get(health))
         .route("/v1/embeddings", post(openai_embeddings))
         .route("/embed", post(tei_embed))
         .route("/models", get(models))
@@ -42,6 +41,8 @@ pub fn create_router(engine: Arc<Engine>, cfg: RouterConfig) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
         .layer(ConcurrencyLimitLayer::new(cfg.max_concurrent_requests))
+        // /health is added after the limits, so a supervisor still gets an answer while the server is saturated
+        .route("/health", get(health))
         .with_state(state)
 }
 
