@@ -85,11 +85,10 @@ async fn create_embeddings(
     };
 
     let total_tokens: usize = texts.iter().map(|t| t.split_whitespace().count()).sum();
-    let vectors = state
-        .engine
-        .embed_batch_with_dimensions(&texts, payload.dimensions)
-        .await
-        .unwrap_or_else(|_| vec![vec![0.0f32; state.engine.batcher.model_spec.default_dimension]; texts.len()]);
+    let vectors = match state.engine.embed_batch_with_dimensions(&texts, payload.dimensions).await {
+        Ok(v) => v,
+        Err(e) => return backend_failed(e),
+    };
 
     let data: Vec<OpenAIEmbeddingItem> = vectors
         .into_iter()
@@ -110,6 +109,16 @@ async fn create_embeddings(
             "total_tokens": total_tokens
         }),
     })
+    .into_response()
+}
+
+/// A failed embedding is an error the caller can see, never a placeholder vector.
+fn backend_failed(e: anyhow::Error) -> axum::response::Response {
+    (
+        axum::http::StatusCode::BAD_GATEWAY,
+        Json(serde_json::json!({"error": {"message": e.to_string(), "type": "backend_unavailable"}})),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -133,13 +142,10 @@ async fn tei_embed(
         vec![]
     };
 
-    let vectors = state
-        .engine
-        .embed_batch(&texts)
-        .await
-        .unwrap_or_else(|_| vec![vec![0.0f32; state.engine.batcher.model_spec.default_dimension]; texts.len()]);
-
-    Json(vectors)
+    match state.engine.embed_batch(&texts).await {
+        Ok(vectors) => Json(vectors).into_response(),
+        Err(e) => backend_failed(e),
+    }
 }
 
 async fn list_models() -> impl IntoResponse {

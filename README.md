@@ -6,6 +6,17 @@ Omni-Embeddings is an ultra-fast, ultra-lightweight inference server designed to
 
 ---
 
+## ⚠️ What this server is, and how to read the benchmarks
+
+Omni-Embeddings does **not** contain the model. It is a cache and batching front end: every text that is not in the cache is sent to a TEI-compatible backend (`OMNI_BACKEND_URL`, default `http://127.0.0.1:8082/embed`), and the backend runs the model. So:
+
+- A backend is required. If it is down, unreachable or returns something unexpected (wrong count, wrong dimension, non-finite numbers), Omni answers with an error (HTTP 502 on the HTTP routes). It never returns a placeholder vector, and failures are never cached.
+- "Cold" numbers below are the backend's own speed. The memory figure (5.1 MB) is Omni's process only; the model's memory is in the backend.
+- "Cached" numbers are cache hits on repeated text. They say nothing about the speed of new text.
+- "Identity with the baseline" compares the same weights served two ways. It is not a comparison with a different provider's embeddings: vectors from different models cannot be compared or mixed in one index.
+
+---
+
 ## 🏆 Head-to-Head: Omni-Embeddings vs. Hugging Face Gold TEI
 
 Empirical benchmark conducted on **plain CPU silicon** using **180 real enterprise document chunks from PDF knowledge bases** (`KB_Test`), evaluating Google's 740M parameter `google/embeddinggemma-2`:

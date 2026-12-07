@@ -23,6 +23,13 @@ impl TEIStandardEmbeddingEngine {
         }
     }
 
+    /// Same as `new`, with the backend's /embed URL given explicitly.
+    pub fn with_backend(max_batch_tokens: usize, max_batch_size: usize, model_spec: ModelSpec, backend_url: String) -> Self {
+        Self {
+            batcher: Arc::new(DynamicBatcher::with_backend(max_batch_tokens, max_batch_size, model_spec, backend_url)),
+        }
+    }
+
     /// Embed an individual text sequence
     pub async fn embed_text(&self, text: &str) -> anyhow::Result<Vec<f32>> {
         self.embed_text_with_dimensions(text, None).await
