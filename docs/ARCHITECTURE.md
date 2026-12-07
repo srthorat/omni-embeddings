@@ -1,37 +1,29 @@
 # Architecture
 
 ```
-client ──HTTP──▶ routes (auth, body/concurrency limits, request validation)
+client ──HTTP──▶ routes (auth, body/concurrency limits, validation)
                     │
-                  Engine (input checks, dimension check, shape = shorten + normalise)
+                  Engine (input checks, timeout → 504, shape = normalise)
                     │
                   Batcher ── cache hit ───────────────▶ answer
                     │   └─ same text already running ─▶ wait for that result
                     │
-                    ▼  texts that arrive within `max_wait` (default 3 ms), grouped by (input_type, truncate)
-                  Backend
-                    ├─ NativeBackend: tokenizer → length-sorted padded groups → BERT / XLM-RoBERTa (candle, CPU, f32) → pooling
-                    └─ RemoteBackend: POST /embed to a TEI-compatible server (retries, reply validation)
+                    ▼  bounded queue (full → 503); texts arriving within `max_wait` are grouped
+                  OnnxBackend: tokenizer → length-sorted padded groups → bge-m3 int8 (ONNX Runtime, CPU) → CLS pooling
+                    ▲
+        watchdog ───┘ polls `ready()`; if the backend has failed, shuts the server down with exit code 1
 ```
 
-## What each part does
+- **routes.rs** — `/v1/embeddings`, `/embed`, `/models`, `/health`; bearer auth, 8 MB body limit, concurrency limit.
+- **engine.rs** — validates the request, asks the batcher for every text, normalises, applies the request timeout.
+- **batcher.rs** — bounded queue (`try_send`, so overload is an immediate 503), cache, in-flight de-duplication. The backend call runs in its own spawned task, so a panic there cannot take the batching loop down, and every waiter is always answered. A failed computation is never cached.
+- **onnx.rs** — loads the model, checks input/output names, runs a self-test, groups texts, runs ONNX Runtime inside `catch_unwind`, validates output shape and finiteness. After a caught panic the backend is marked failed and refuses further work.
+- **download.rs** — pinned Hugging Face revision, SHA-256 per file, retries, `.part` files.
+- **model.rs / error.rs / backend.rs** — model facts, the error type and its HTTP mapping, the backend trait (the mock in the tests implements it).
 
-- **routes.rs** — `/v1/embeddings` (OpenAI shape), `/embed` (TEI shape), `/models`, `/health`. Optional bearer-token auth (everything but `/health`), 8 MB body limit, concurrency limit. Errors are JSON with a status that says what is wrong (400 bad request, 404 wrong model, 413 too long, 502 backend failed, 503 not ready).
-- **engine.rs** — checks the request (non-empty, at most 256 inputs, at most 200,000 characters each, a supported `dimensions`), asks the batcher for every text at once, then shortens and normalises each vector. Backends return raw pooled vectors, so `normalize=false` really returns unnormalised vectors.
-- **batcher.rs** — one queue. The cache key covers model, input type, `truncate` and text. Concurrent requests for the same new text share one computation. A failed computation is reported to every waiter and never cached.
-- **native.rs** — loads `config.json`, `tokenizer.json` and the weights (`model.safetensors`, sharded safetensors, or `pytorch_model.bin`). `model_type` `bert` and `xlm-roberta` are supported. Texts are tokenised with the model's own tokenizer, sorted by length, and run in groups padded only to the group's longest text (up to `MAX_BATCH_TOKENS` padded tokens). One batch runs at a time by default, because one batch already uses every core.
-- **remote.rs** — for when the model runs elsewhere. Validates every reply (count, dimension, finite numbers) and retries.
-- **model.rs** — what the server must know about a model: dimension, context, pooling, e5 prefixes. Known families (multilingual-e5, bge-m3) are built in; any other model needs `--pooling` (and prefixes if it uses them). A model whose settings are not known is refused.
-
-## Correctness checks
-
-`scripts/reference.py` makes vectors with sentence-transformers; `tests/native_parity.rs` compares the server's vectors with them (cosine above 0.99999), checks that a batch gives the same vectors as single requests, and checks the too-long behaviour. Run results are in the README.
-
-Leading and trailing whitespace is removed from every text before tokenising. Without that, the Rust tokenizer adds a stray `▁` token for a trailing space and the vector drifts from the reference (cosine 0.978 for `"hello world "`).
+Leading and trailing whitespace is removed from every text before tokenising; otherwise the tokenizer adds a stray `▁` token and the vector drifts from the reference.
 
 ## Not built
 
-- Image or other non-text input. Only text encoders are supported.
-- Architectures other than BERT and XLM-RoBERTa (no Gemma-based embedders, no NomicBERT, no jina-bert, no gte "new" architecture).
-- GPU, quantisation, or MKL/Accelerate builds. Everything runs in f32 on the CPU with candle's default kernels.
-- True ragged (unpadded) batching. Length sorting keeps padding small but does not remove it.
+- Other models, image input, GPU, a remote/TEI backend (removed on purpose: one model, no fallback).
+- Ragged (unpadded) batching.

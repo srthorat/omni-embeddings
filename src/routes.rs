@@ -1,6 +1,5 @@
 use crate::engine::Engine;
 use crate::error::EmbedError;
-use crate::model::InputKind;
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{header, StatusCode},
@@ -62,7 +61,7 @@ async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Respon
 
 async fn health(State(state): State<AppState>) -> Response {
     let spec = state.engine.spec();
-    let ready = state.engine.batcher.backend.ready().await;
+    let ready = state.engine.ready().await;
     state.engine.batcher.cache.sync().await;
     let (hits, misses, entries) = state.engine.batcher.cache.stats();
     let total = hits + misses;
@@ -82,8 +81,7 @@ async fn health(State(state): State<AppState>) -> Response {
 async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
     let spec = state.engine.spec();
     Json(serde_json::json!({"object": "list", "data": [{"id": spec.id, "object": "model", "owned_by": "local", "dimension": spec.dimension,
-        "max_tokens": spec.max_tokens, "pooling": spec.pooling, "supported_dimensions": std::iter::once(spec.dimension).chain(spec.matryoshka_dims.iter().copied()).collect::<Vec<_>>(),
-        "query_prefix": spec.query_prefix, "passage_prefix": spec.passage_prefix}]}))
+        "max_tokens": spec.max_tokens, "supported_dimensions": [spec.dimension]}]}))
 }
 
 #[derive(Deserialize)]
@@ -91,6 +89,13 @@ async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
 enum OneOrMany {
     One(String),
     Many(Vec<serde_json::Value>),
+}
+
+fn check_input_type(t: Option<&str>) -> Result<(), EmbedError> {
+    match t.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("query") | Some("passage") | Some("document") => Ok(()),
+        Some(other) => Err(EmbedError::BadRequest(format!("input_type must be \"query\" or \"passage\", got {other:?}"))),
+    }
 }
 
 fn strings(input: OneOrMany) -> Result<Vec<String>, EmbedError> {
@@ -112,7 +117,7 @@ struct OpenAIRequest {
     input: OneOrMany,
     model: Option<String>,
     dimensions: Option<usize>,
-    /// Extension: "query" or "passage" (default). Models such as e5 need to know which.
+    /// Accepted for compatibility ("query" or "passage"). bge-m3 treats both the same, so it changes nothing.
     input_type: Option<String>,
     /// Extension: cut a text that is too long instead of refusing it (default: refuse).
     #[serde(default)]
@@ -133,7 +138,8 @@ async fn openai_embeddings(State(state): State<AppState>, Json(req): Json<OpenAI
             return Err(EmbedError::NotFound(format!("this server serves {served:?}, not {m:?}")));
         }
     }
-    let out = state.engine.embed(strings(req.input)?, InputKind::parse(req.input_type.as_deref())?, req.dimensions, true, req.truncate).await?;
+    check_input_type(req.input_type.as_deref())?;
+    let out = state.engine.embed(strings(req.input)?, req.dimensions, true, req.truncate).await?;
     let data: Vec<OpenAIItem> = out.vectors.into_iter().enumerate().map(|(index, embedding)| OpenAIItem { object: "embedding", index, embedding }).collect();
     Ok(Json(serde_json::json!({
         "object": "list", "data": data, "model": served,
@@ -157,6 +163,7 @@ fn yes() -> bool {
 }
 
 async fn tei_embed(State(state): State<AppState>, Json(req): Json<TeiRequest>) -> Result<Json<Vec<Vec<f32>>>, EmbedError> {
-    let out = state.engine.embed(strings(req.inputs)?, InputKind::parse(req.input_type.as_deref())?, req.dimensions, req.normalize, req.truncate).await?;
+    check_input_type(req.input_type.as_deref())?;
+    let out = state.engine.embed(strings(req.inputs)?, req.dimensions, req.normalize, req.truncate).await?;
     Ok(Json(out.vectors))
 }

@@ -1,66 +1,35 @@
-use clap::{Parser, ValueEnum};
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use clap::Parser;
 use omni_embeddings::backend::Backend;
-use omni_embeddings::model::{known_family, ModelSpec, Pooling};
-use omni_embeddings::native::{NativeBackend, Overrides};
-use omni_embeddings::remote::RemoteBackend;
+use omni_embeddings::download::ensure_model_files;
+use omni_embeddings::onnx::OnnxBackend;
 use omni_embeddings::routes::{create_router, RouterConfig};
 use omni_embeddings::{Engine, EngineConfig};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-#[derive(Clone, Copy, ValueEnum, Debug)]
-enum Mode {
-    /// Run the model in this process.
-    Native,
-    /// Forward to a TEI-compatible server.
-    Remote,
-}
-
-#[derive(Clone, Copy, ValueEnum, Debug)]
-enum PoolingArg {
-    Mean,
-    Cls,
-}
-
 #[derive(Parser, Debug)]
-#[command(name = "omni-embeddings", version, about = "Embedding server: runs bert/xlm-roberta encoders in-process, with cache, batching and OpenAI/TEI-compatible APIs")]
+#[command(name = "omni-embeddings", version, about = "Embedding server for BAAI/bge-m3 (int8 ONNX) with cache, batching and OpenAI/TEI-compatible APIs")]
 struct Args {
     #[arg(short, long, env = "PORT", default_value_t = 8000)]
     port: u16,
     /// Address to bind. Loopback by default: set OMNI_API_KEY before listening on anything else.
     #[arg(long, env = "HOST", default_value = "127.0.0.1")]
     host: String,
-    /// Hugging Face model id, e.g. intfloat/multilingual-e5-base or BAAI/bge-m3.
-    #[arg(short, long, env = "MODEL_ID")]
-    model_id: String,
-    #[arg(long, env = "OMNI_MODE", value_enum, default_value_t = Mode::Native)]
-    mode: Mode,
-    /// Directory with config.json, tokenizer.json and the weights. Default: download to the cache directory.
-    #[arg(long, env = "MODEL_DIR")]
-    model_dir: Option<PathBuf>,
-    #[arg(long, env = "OMNI_CACHE_DIR", default_value = "./models")]
-    model_cache_dir: PathBuf,
-    /// Native mode: pooling, when the model is not one this server knows (e5: mean, bge-m3: cls).
-    #[arg(long, env = "OMNI_POOLING", value_enum)]
-    pooling: Option<PoolingArg>,
-    #[arg(long, env = "OMNI_QUERY_PREFIX")]
-    query_prefix: Option<String>,
-    #[arg(long, env = "OMNI_PASSAGE_PREFIX")]
-    passage_prefix: Option<String>,
-    /// Remote mode: the TEI /embed URL.
-    #[arg(long, env = "OMNI_BACKEND_URL")]
-    backend_url: Option<String>,
-    /// Remote mode: the model's output size and context (the remote server does not say).
-    #[arg(long, env = "OMNI_REMOTE_DIMENSION")]
-    remote_dimension: Option<usize>,
-    #[arg(long, env = "OMNI_REMOTE_MAX_TOKENS", default_value_t = 512)]
-    remote_max_tokens: usize,
-    #[arg(long, env = "OMNI_BACKEND_TIMEOUT_SECS", default_value_t = 30)]
-    backend_timeout_secs: u64,
-    #[arg(long, env = "OMNI_BACKEND_RETRIES", default_value_t = 2)]
-    backend_retries: usize,
+    /// Where the model files are kept (downloaded here on first start, checked against a pinned checksum).
+    #[arg(long, env = "MODEL_DIR", default_value = "./models/bge-m3-int8")]
+    model_dir: PathBuf,
+    /// Never download: fail at start-up if a model file is missing.
+    #[arg(long, env = "OMNI_OFFLINE")]
+    offline: bool,
+    /// Threads ONNX Runtime may use. Default: all cores.
+    #[arg(long, env = "OMNI_THREADS")]
+    threads: Option<usize>,
     /// Most padded tokens run through the model at once.
     #[arg(long, env = "MAX_BATCH_TOKENS", default_value_t = 8192)]
     max_batch_tokens: usize,
@@ -68,7 +37,10 @@ struct Args {
     max_batch_size: usize,
     #[arg(long, env = "OMNI_MAX_WAIT_MS", default_value_t = 3)]
     max_wait_ms: u64,
-    /// Batches computed at the same time (inference already uses every core, so 1 is usually right).
+    /// Texts allowed to wait for a batch before new ones are refused with 503.
+    #[arg(long, env = "OMNI_QUEUE_DEPTH", default_value_t = 1024)]
+    queue_depth: usize,
+    /// Batches computed at the same time (a batch already uses every core, so 1 is usually right).
     #[arg(long, env = "OMNI_WORKERS", default_value_t = 1)]
     workers: usize,
     #[arg(long, env = "OMNI_CACHE_SIZE", default_value_t = 100_000)]
@@ -78,57 +50,149 @@ struct Args {
     api_key: Option<String>,
     #[arg(long, env = "OMNI_MAX_INPUTS", default_value_t = 256)]
     max_inputs: usize,
+    /// A request that takes longer than this is answered with 504.
+    #[arg(long, env = "OMNI_REQUEST_TIMEOUT_SECS", default_value_t = 120)]
+    request_timeout_secs: u64,
+    /// On shutdown, how long requests already running may take to finish.
+    #[arg(long, env = "OMNI_SHUTDOWN_GRACE_SECS", default_value_t = 20)]
+    shutdown_grace_secs: u64,
+}
+
+/// Why the server stopped.
+#[derive(Clone)]
+enum Stop {
+    /// SIGINT or SIGTERM: a normal stop.
+    Signal,
+    /// The model or the batching task failed: exit non-zero so the supervisor restarts a clean process.
+    Failed(String),
+}
+
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM ({e}); only Ctrl-C will stop the server cleanly");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "omni_embeddings=info,tower_http=info".into()))
         .with(tracing_subscriber::fmt::layer())
         .init();
-    let args = Args::parse();
+    // a panic in any thread is logged with its location instead of disappearing into stderr
+    std::panic::set_hook(Box::new(|info| {
+        let location = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        tracing::error!("panic at {location}: {info}");
+    }));
 
-    let backend: Arc<dyn Backend> = match args.mode {
-        Mode::Native => {
-            let dir = omni_embeddings::download::ensure_model_dir(&args.model_id, args.model_dir.clone(), &args.model_cache_dir).await?;
-            let over = Overrides {
-                pooling: args.pooling.map(|p| match p { PoolingArg::Mean => Pooling::Mean, PoolingArg::Cls => Pooling::Cls }),
-                query_prefix: args.query_prefix.clone(),
-                passage_prefix: args.passage_prefix.clone(),
-            };
-            let (id, bt, w) = (args.model_id.clone(), args.max_batch_tokens, args.workers);
-            tracing::info!("loading {id} from {}", dir.display());
-            Arc::new(tokio::task::spawn_blocking(move || NativeBackend::load(&id, &dir, over, bt, w)).await??)
+    match run(Args::parse()).await {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::error!("{e:#}");
+            ExitCode::from(1)
         }
-        Mode::Remote => {
-            let url = args.backend_url.clone().ok_or_else(|| anyhow::anyhow!("--backend-url is required in remote mode"))?;
-            let dimension = args.remote_dimension.ok_or_else(|| anyhow::anyhow!("--remote-dimension is required in remote mode"))?;
-            let family = known_family(&args.model_id);
-            let spec = ModelSpec {
-                id: args.model_id.clone(),
-                dimension,
-                max_tokens: args.remote_max_tokens,
-                pooling: Pooling::Mean,
-                query_prefix: args.query_prefix.clone().or_else(|| family.as_ref().map(|f| f.query_prefix.to_string())).unwrap_or_default(),
-                passage_prefix: args.passage_prefix.clone().or_else(|| family.as_ref().map(|f| f.passage_prefix.to_string())).unwrap_or_default(),
-                matryoshka_dims: vec![],
-            };
-            Arc::new(RemoteBackend::new(spec, url, Duration::from_secs(args.backend_timeout_secs), args.backend_retries))
-        }
-    };
+    }
+}
+
+async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    let files = ensure_model_files(&args.model_dir, args.offline).await?;
+    let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+    tracing::info!("loading the model with {threads} threads");
+    let (bt, w) = (args.max_batch_tokens, args.workers);
+    // loading also runs a self-test embedding: a model that loads but gives bad vectors stops the server here
+    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, w)).await??;
+    let backend: Arc<dyn Backend> = Arc::new(backend);
     tracing::info!("serving {} — {}", backend.spec().id, backend.describe());
 
     let engine = Arc::new(Engine::new(
         backend,
-        EngineConfig { max_inputs_per_request: args.max_inputs, max_batch_size: args.max_batch_size, max_wait: Duration::from_millis(args.max_wait_ms), cache_capacity: args.cache_size, ..Default::default() },
+        EngineConfig {
+            max_inputs_per_request: args.max_inputs,
+            max_batch_size: args.max_batch_size,
+            max_wait: Duration::from_millis(args.max_wait_ms),
+            queue_depth: args.queue_depth,
+            request_timeout: Duration::from_secs(args.request_timeout_secs),
+            cache_capacity: args.cache_size,
+            ..Default::default()
+        },
     ));
-    if args.api_key.is_none() && args.host != "127.0.0.1" && args.host != "localhost" && args.host != "::1" {
+    if args.api_key.is_none() && !["127.0.0.1", "localhost", "::1"].contains(&args.host.as_str()) {
         tracing::warn!("listening on {} without OMNI_API_KEY: anyone who can reach this port can use the server", args.host);
     }
-    let app = create_router(engine, RouterConfig { api_key: args.api_key.clone(), ..Default::default() });
+    let app = create_router(engine.clone(), RouterConfig { api_key: args.api_key.clone(), ..Default::default() }).layer(TraceLayer::new_for_http());
     let addr = format!("{}:{}", args.host, args.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| anyhow::anyhow!("cannot listen on {addr}: {e}"))?;
     tracing::info!("listening on http://{addr}");
-    axum::serve(listener, app).await?;
-    Ok(())
+
+    // Two ways to stop: a signal, or the engine reporting that it can no longer serve.
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel::<Option<Stop>>(None);
+    tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            let stop = loop {
+                tokio::select! {
+                    _ = wait_for_signal() => break Stop::Signal,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        if let Err(e) = engine.ready().await {
+                            break Stop::Failed(e.to_string());
+                        }
+                    }
+                }
+            };
+            let _ = stop_tx.send(Some(stop));
+        }
+    });
+
+    let mut graceful_rx = stop_rx.clone();
+    let graceful = async move {
+        let _ = graceful_rx.wait_for(|v| v.is_some()).await;
+    };
+    let mut server = tokio::spawn(async move { axum::serve(listener, app).with_graceful_shutdown(graceful).await });
+
+    let stop = tokio::select! {
+        changed = stop_rx.wait_for(|v| v.is_some()) => match changed {
+            Ok(v) => v.clone().unwrap_or(Stop::Signal),
+            Err(_) => Stop::Failed("the stop watcher ended unexpectedly".into()),
+        },
+        ended = &mut server => {
+            // the server returned before anyone asked it to stop: it failed
+            return match ended {
+                Ok(Ok(())) => Err(anyhow::anyhow!("the HTTP server stopped unexpectedly")),
+                Ok(Err(e)) => Err(anyhow::anyhow!("the HTTP server failed: {e}")),
+                Err(e) => Err(anyhow::anyhow!("the HTTP server task crashed: {e}")),
+            };
+        }
+    };
+
+    match &stop {
+        Stop::Signal => tracing::info!("stopping: signal received; finishing running requests (up to {} s)", args.shutdown_grace_secs),
+        Stop::Failed(why) => tracing::error!("stopping: {why}; finishing running requests (up to {} s), then exiting for a restart", args.shutdown_grace_secs),
+    }
+    match tokio::time::timeout(Duration::from_secs(args.shutdown_grace_secs), &mut server).await {
+        Ok(Ok(Ok(()))) => tracing::info!("stopped cleanly"),
+        Ok(Ok(Err(e))) => tracing::warn!("server error while stopping: {e}"),
+        Ok(Err(e)) => tracing::warn!("server task failed while stopping: {e}"),
+        Err(_) => tracing::warn!("grace period over: stopping with requests still running"),
+    }
+    Ok(match stop {
+        Stop::Signal => ExitCode::SUCCESS,
+        Stop::Failed(_) => ExitCode::from(1),
+    })
 }

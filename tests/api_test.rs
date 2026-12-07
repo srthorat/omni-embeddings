@@ -53,7 +53,7 @@ async fn the_same_new_text_asked_at_once_is_computed_once() {
     let reqs = (0..8).map(|_| call(&app, "POST", "/embed", serde_json::json!({"inputs": ["same text"]}), None));
     let results = futures::future::join_all(reqs).await;
     assert!(results.iter().all(|(s, _)| *s == StatusCode::OK));
-    let texts: usize = mock.calls.lock().unwrap().iter().map(|c| c.2.len()).sum();
+    let texts: usize = mock.calls.lock().unwrap().iter().map(|c| c.1.len()).sum();
     assert_eq!(texts, 1, "eight identical concurrent requests must share one computation");
 }
 
@@ -72,10 +72,10 @@ async fn a_backend_failure_is_a_502_and_is_not_cached() {
     let app = app(mock.clone());
     mock.fail.store(true, Ordering::SeqCst);
     let (s, body) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["x"]}), None).await;
-    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body["error"]["type"], "backend_error");
     let (s, _) = call(&app, "POST", "/v1/embeddings", serde_json::json!({"input": "x"}), None).await;
-    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
     mock.fail.store(false, Ordering::SeqCst);
     let (s, v) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["x"]}), None).await;
     assert_eq!(s, StatusCode::OK, "the failure must not have been remembered");
@@ -83,14 +83,13 @@ async fn a_backend_failure_is_a_502_and_is_not_cached() {
 }
 
 #[tokio::test]
-async fn query_and_passage_are_different_inputs() {
+async fn input_type_is_accepted_but_changes_nothing() {
     let mock = Mock::new();
     let app = app(mock.clone());
     let (_, q) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["hello"], "input_type": "query"}), None).await;
     let (_, p) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["hello"], "input_type": "passage"}), None).await;
-    let (_, d) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["hello"]}), None).await;
-    assert_ne!(q, p, "the model's query and passage prefixes must be applied");
-    assert_eq!(p, d, "passage is the default");
+    assert_eq!(q, p, "bge-m3 treats queries and passages the same");
+    assert_eq!(mock.call_count.load(Ordering::SeqCst), 1, "so the second one is a cache hit");
     let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["hello"], "input_type": "other"}), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
@@ -101,23 +100,21 @@ async fn normalize_flag_is_honoured() {
     let (_, v) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["hello"]}), None).await;
     assert!((norm(&floats(&v[0])) - 1.0).abs() < 1e-5);
     let (_, raw) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["hello"], "normalize": false}), None).await;
-    let expected: Vec<f64> = vector_for("p: hello").iter().map(|x| *x as f64).collect();
+    let expected: Vec<f64> = vector_for("hello").iter().map(|x| *x as f64).collect();
     assert_eq!(floats(&raw[0]), expected);
 }
 
 #[tokio::test]
-async fn dimensions_must_be_ones_the_model_supports() {
+async fn only_the_models_own_dimension_is_allowed() {
     let app = app(Mock::new());
-    let (s, v) = call(&app, "POST", "/v1/embeddings", serde_json::json!({"input": "hi", "dimensions": 4}), None).await;
+    let (s, v) = call(&app, "POST", "/v1/embeddings", serde_json::json!({"input": "hi", "dimensions": 8}), None).await;
     assert_eq!(s, StatusCode::OK);
-    let e = floats(&v["data"][0]["embedding"]);
-    assert_eq!(e.len(), 4);
-    assert!((norm(&e) - 1.0).abs() < 1e-5);
-    let (s, body) = call(&app, "POST", "/v1/embeddings", serde_json::json!({"input": "hi", "dimensions": 5}), None).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert!(body["error"]["message"].as_str().unwrap().contains("does not support 5"));
-    let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["hi"], "dimensions": 8}), None).await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(floats(&v["data"][0]["embedding"]).len(), 8);
+    for d in [4, 5, 16, 0] {
+        let (s, body) = call(&app, "POST", "/v1/embeddings", serde_json::json!({"input": "hi", "dimensions": d}), None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "dimensions {d}");
+        assert!(body["error"]["message"].as_str().unwrap().contains("only supports 8"));
+    }
 }
 
 #[tokio::test]
@@ -195,7 +192,6 @@ async fn models_lists_what_is_really_served() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["data"][0]["id"], "test/model");
     assert_eq!(b["data"][0]["dimension"], 8);
-    assert_eq!(b["data"][0]["supported_dimensions"], serde_json::json!([8, 4]));
 }
 
 #[tokio::test]
@@ -204,7 +200,64 @@ async fn results_keep_the_order_of_the_inputs() {
     let inputs: Vec<String> = (0..20).map(|i| format!("text {i}")).collect();
     let (_, v) = call(&app, "POST", "/embed", serde_json::json!({"inputs": inputs.clone(), "normalize": false}), None).await;
     for (i, t) in inputs.iter().enumerate() {
-        let expected: Vec<f64> = vector_for(&format!("p: {t}")).iter().map(|x| *x as f64).collect();
+        let expected: Vec<f64> = vector_for(t).iter().map(|x| *x as f64).collect();
         assert_eq!(floats(&v[i]), expected, "input {i}");
     }
+}
+
+// ---- crash handling ----
+
+#[tokio::test]
+async fn a_panicking_backend_is_an_error_and_nobody_waits_forever() {
+    let mock = Mock::new();
+    let app = app(mock.clone());
+    mock.panic.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        // the second request is for the same text: a stale in-flight entry would make it wait forever
+        let r = tokio::time::timeout(Duration::from_secs(5), call(&app, "POST", "/embed", serde_json::json!({"inputs": ["boom"]}), None)).await;
+        let (s, body) = r.expect("a panic in the backend must not leave the request hanging");
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"]["type"], "backend_error");
+    }
+    mock.panic.store(false, Ordering::SeqCst);
+    let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["boom"]}), None).await;
+    assert_eq!(s, StatusCode::OK, "the server keeps working after a backend panic");
+}
+
+#[tokio::test]
+async fn waiters_on_the_same_text_all_get_the_failure() {
+    let mock = Mock::slow(Duration::from_millis(100));
+    let app = app(mock.clone());
+    mock.fail.store(true, Ordering::SeqCst);
+    let reqs = (0..5).map(|_| call(&app, "POST", "/embed", serde_json::json!({"inputs": ["same"]}), None));
+    let results = tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(reqs)).await.expect("no request may hang");
+    assert!(results.iter().all(|(s, _)| *s == StatusCode::INTERNAL_SERVER_ERROR));
+}
+
+#[tokio::test]
+async fn a_full_queue_is_a_503_with_retry_after() {
+    let mock = Mock::slow(Duration::from_millis(300));
+    let app = app_with(mock, RouterConfig::default(), EngineConfig { queue_depth: 1, max_batch_size: 1, ..Default::default() });
+    let reqs = (0..12).map(|i| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder().method("POST").uri("/embed").header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"inputs": [format!("text {i}")]}).to_string())).unwrap();
+            app.oneshot(req).await.unwrap()
+        }
+    });
+    let responses = tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(reqs)).await.expect("overload must not hang");
+    let rejected: Vec<_> = responses.iter().filter(|r| r.status() == StatusCode::SERVICE_UNAVAILABLE).collect();
+    assert!(!rejected.is_empty(), "some of 12 simultaneous requests must be refused when the queue holds 1");
+    assert!(rejected.iter().all(|r| r.headers().get("retry-after").is_some()));
+    assert!(responses.iter().any(|r| r.status() == StatusCode::OK), "and some must still be served");
+}
+
+#[tokio::test]
+async fn a_slow_request_is_a_504() {
+    let mock = Mock::slow(Duration::from_millis(1500));
+    let app = app_with(mock, RouterConfig::default(), EngineConfig { request_timeout: Duration::from_millis(100), ..Default::default() });
+    let (s, body) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["slow"]}), None).await;
+    assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(body["error"]["type"], "timeout");
 }

@@ -4,17 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::model::InputKind;
-
-/// One cached result: the raw pooled vector and the token count.
+/// One cached result: the raw vector and the token count.
 #[derive(Clone)]
 pub struct Entry {
     pub vector: Arc<Vec<f32>>,
     pub tokens: usize,
 }
 
-/// W-TinyLFU cache of results. The key covers everything that changes the answer: the model, what the text is for
-/// (query or passage), whether it may be truncated, and the text itself.
+/// W-TinyLFU cache of results. The key covers everything that changes the answer: the model, whether the text may be truncated,
+/// and the text itself.
 #[derive(Clone)]
 pub struct VectorCache {
     cache: Cache<String, Entry>,
@@ -29,10 +27,10 @@ impl VectorCache {
         Self { cache, model_id: model_id.into(), hits: Arc::new(AtomicU64::new(0)), misses: Arc::new(AtomicU64::new(0)) }
     }
 
-    pub fn key(&self, kind: InputKind, truncate: bool, text: &str) -> String {
+    pub fn key(&self, truncate: bool, text: &str) -> String {
         let mut h = Sha256::new();
         h.update(self.model_id.as_bytes());
-        h.update([0, kind as u8, truncate as u8, 0]);
+        h.update([0, truncate as u8, 0]);
         h.update(text.as_bytes());
         format!("{:x}", h.finalize())
     }

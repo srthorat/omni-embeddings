@@ -1,10 +1,11 @@
 [package]
 name = "omni-embeddings"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Omni Embeddings contributors"]
-description = "Embedding server that runs bert and xlm-roberta encoders (multilingual-e5, bge-m3) in-process with candle, with a result cache, request batching and OpenAI- and TEI-compatible APIs"
+description = "Embedding server for BAAI/bge-m3 (int8 ONNX) running in-process on ONNX Runtime, with a result cache, request batching and OpenAI- and TEI-compatible APIs"
 license = "Apache-2.0"
+rust-version = "1.85"
 
 [[bin]]
 name = "omni-embeddings"
@@ -15,25 +16,27 @@ name = "omni_embeddings"
 path = "src/lib.rs"
 
 [dependencies]
-candle-core = "=0.10.2"
-candle-nn = "=0.10.2"
-candle-transformers = "=0.10.2"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls"] }
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
-safetensors = "0.6"
 tokio = { version = "1.38", features = ["full"] }
 axum = { version = "0.7", features = ["macros"] }
-tower = { version = "0.4", features = ["util", "timeout", "limit"] }
-tower-http = { version = "0.5", features = ["cors", "trace"] }
+tower = { version = "0.4", features = ["util", "limit"] }
+tower-http = { version = "0.5", features = ["trace"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-bytes = "1.6"
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 moka = { version = "0.12", features = ["future"] }
 sha2 = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 anyhow = "1.0"
 thiserror = "1.0"
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive", "env"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"

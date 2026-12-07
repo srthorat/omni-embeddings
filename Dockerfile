@@ -1,6 +1,8 @@
 # Build:  docker build -t omni-embeddings .
-# Run:    docker run -p 8000:8000 -e MODEL_ID=intfloat/multilingual-e5-base -e OMNI_API_KEY=change-me -v omni-models:/models omni-embeddings
-# The model is downloaded to /models on first start (mount a volume to keep it).
+# Run:    docker run --restart unless-stopped -p 8000:8000 -e OMNI_API_KEY=change-me -v omni-models:/models omni-embeddings
+# The pinned bge-m3 int8 model (568 MB) is downloaded to /models on first start and checked against its SHA-256;
+# mount a volume to keep it. Needs about 1.5 GB of memory. The process exits non-zero if the model fails,
+# so run it under a supervisor (--restart unless-stopped, ECS, systemd).
 FROM rust:1-bookworm AS builder
 WORKDIR /usr/src/omni-embeddings
 COPY Cargo.toml Cargo.lock ./
@@ -9,6 +11,6 @@ RUN cargo build --release
 
 FROM gcr.io/distroless/cc-debian12
 COPY --from=builder /usr/src/omni-embeddings/target/release/omni-embeddings /usr/local/bin/omni-embeddings
-ENV PORT=8000 HOST=0.0.0.0 OMNI_CACHE_DIR=/models
+ENV PORT=8000 HOST=0.0.0.0 MODEL_DIR=/models/bge-m3-int8
 EXPOSE 8000
 ENTRYPOINT ["omni-embeddings"]
