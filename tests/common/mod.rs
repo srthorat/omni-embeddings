@@ -31,7 +31,10 @@ impl Mock {
         Self::slow(Duration::from_millis(0))
     }
     pub fn with_fast_lane(delay: Duration) -> Arc<Self> {
-        Arc::new(Self { spec: spec(), calls: Mutex::new(vec![]), call_count: AtomicUsize::new(0), fail: AtomicBool::new(false), panic: AtomicBool::new(false), delay, lanes: 2, lane_log: Mutex::new(vec![]) })
+        Self::with_fast_lanes(delay, 1)
+    }
+    pub fn with_fast_lanes(delay: Duration, fast: usize) -> Arc<Self> {
+        Arc::new(Self { spec: spec(), calls: Mutex::new(vec![]), call_count: AtomicUsize::new(0), fail: AtomicBool::new(false), panic: AtomicBool::new(false), delay, lanes: 1 + fast, lane_log: Mutex::new(vec![]) })
     }
     pub fn slow(delay: Duration) -> Arc<Self> {
         Arc::new(Self { spec: spec(), calls: Mutex::new(vec![]), call_count: AtomicUsize::new(0), fail: AtomicBool::new(false), panic: AtomicBool::new(false), delay, lanes: 1, lane_log: Mutex::new(vec![]) })

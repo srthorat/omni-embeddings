@@ -120,6 +120,46 @@ async fn with_a_fast_lane_a_question_runs_beside_a_document_instead_of_waiting_f
 }
 
 #[tokio::test]
+async fn several_fast_lanes_answer_questions_side_by_side_and_a_lone_question_uses_the_main_lane() {
+    let mock = Mock::with_fast_lanes(Duration::from_millis(200), 3);
+    let app = app(mock.clone());
+    let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["a lone question"]}), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(*mock.lane_log.lock().unwrap(), vec![0], "alone, a question runs in the main lane, which has every thread");
+    let started = std::time::Instant::now();
+    let reqs = (0..4).map(|i| call(&app, "POST", "/embed", serde_json::json!({"inputs": [format!("question {i}")]}), None));
+    let results = futures::future::join_all(reqs).await;
+    assert!(results.iter().all(|(s, _)| *s == StatusCode::OK));
+    assert!(started.elapsed() < Duration::from_millis(390), "four questions on four lanes took {:?}: they ran one after another", started.elapsed());
+    let mut lanes = mock.lane_log.lock().unwrap()[1..].to_vec();
+    lanes.sort();
+    assert_eq!(lanes, vec![0, 1, 2, 3], "each question had its own lane");
+}
+
+#[tokio::test]
+async fn waiting_questions_are_grouped_together_and_never_with_documents() {
+    let mock = Mock::slow(Duration::from_millis(80));
+    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { fast_lane_bytes: 40, group_short: 8, group_long: 2, ..Default::default() });
+    let doc = |i: usize| format!("a long document number {i} {}", "with many more words ".repeat(4));
+    let first = tokio::spawn({
+        let app = app.clone();
+        let inputs = vec![doc(0)];
+        async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": inputs, "truncate": true}), None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // while the model is busy: three documents and four questions arrive
+    let docs = call(&app, "POST", "/embed", serde_json::json!({"inputs": [doc(1), doc(2), doc(3)], "truncate": true}), None);
+    let questions = (0..4).map(|i| call(&app, "POST", "/embed", serde_json::json!({"inputs": [format!("question {i}")], "truncate": true}), None));
+    let (d, q) = tokio::join!(docs, futures::future::join_all(questions));
+    assert_eq!(d.0, StatusCode::OK);
+    assert!(q.iter().all(|(s, _)| *s == StatusCode::OK));
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    let calls = mock.calls.lock().unwrap();
+    let shape: Vec<(usize, bool)> = calls.iter().map(|c| (c.1.len(), c.1.iter().all(|t| t.len() <= 40))).collect();
+    assert_eq!(shape, vec![(1, false), (4, true), (2, false), (1, false)], "the four questions go next as one batch, then the documents two at a time");
+}
+
+#[tokio::test]
 async fn a_long_text_is_not_starved_by_a_stream_of_short_ones() {
     let mock = Mock::slow(Duration::from_millis(40));
     let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { max_starve: Duration::from_millis(100), ..Default::default() });

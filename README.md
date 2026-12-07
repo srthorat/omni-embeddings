@@ -54,6 +54,22 @@ One CPU core (Docker on an Apple M1 Pro, container pinned to one core), every te
 
 For a text neither server has seen, both run the same model file on ONNX Runtime and take the same time (about 52 ms inside either server). Omni is ahead where it does less work or orders it better: repeated text (cache), restarts (cache file), and questions that arrive while documents are being indexed (one text at a time, shortest first, where TEI serves padded batches in arrival order; with `--fast-lane` the question runs beside the document on a second copy of the model, whose thread has priority). Vectors from the two servers differ slightly (cosine about 0.99) because they bundle different ONNX Runtime versions; index and query with the same server.
 
+### Four cores, against TEI 1.10 running the same int8 file
+
+Defaults on both sides, container pinned to 4 cores (Docker on an Apple M1 Pro), five alternating rounds, every text unique unless stated.
+
+| | Omni-Embeddings | TEI 1.10 |
+|---|---|---|
+| New query, one at a time (median) | 24.1 ms | 26.3 ms |
+| New queries, 4 callers at once | 48.2 /s | 45.1 /s |
+| New queries, 16 callers at once | 53.3 /s | 51.7 /s |
+| New passages (~90 words), batches of 24 | 8.4 /s | 9.3 /s |
+| A question asked while a bulk indexing job is running (median) | 64–108 ms | 764–802 ms |
+| The same query again | 2.0 ms | 19.2 ms |
+| Memory | 1.3 GB | 10.5 GB |
+
+With several threads the runtime's worker threads are kept awake between the steps of an inference (`--no-spin` turns that off), and questions that are waiting together run as one batch. Bulk indexing is about 10% behind TEI here: a passage takes about 114 ms in this server's ONNX Runtime build and about 107 ms in TEI's; the server itself adds nothing measurable (0.03 ms between one passage and the next).
+
 Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hinglish: top-1 70%, top-3 95%, top-5 98%. Against the fp32 PyTorch reference, int8 vectors have cosine ≥ 0.98.
 
 ## Options
@@ -65,13 +81,17 @@ Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hi
 | `--host` / `HOST`, `--port` / `PORT` | `127.0.0.1`, `8000` | binds loopback by default |
 | `--api-key` / `OMNI_API_KEY` | none | bearer token required on every route except `/health` |
 | `--threads` / `OMNI_THREADS` | all cores | ONNX Runtime threads |
+| `--no-spin` / `OMNI_NO_SPIN` | off | let the runtime's worker threads sleep between the steps of an inference: less CPU while embedding, but with several threads a text takes about half as long again |
+| `--fast-lanes` / `OMNI_FAST_LANES` | 0 | extra copies of the model for short texts, one thread each (about 0.65 GB apiece): with several cores, questions that arrive together run side by side |
 | `--max-batch-tokens` / `MAX_BATCH_TOKENS` | 8192 | most padded tokens run through the model at once |
 | `--max-batch-size` / `MAX_BATCH_SIZE` | 64 | most texts in one batch |
 | `--batch` / `OMNI_BATCH` | off | off: texts run one at a time, shortest first, so a question is not kept behind a long document and a vector never depends on what it was batched with. on: texts waiting together run as one padded batch (may help with many cores) |
 | `--max-starve-ms` / `OMNI_MAX_STARVE_MS` | 10000 | without `--batch`: a text that has waited this long goes next whatever its length |
 | `--max-wait-ms` / `OMNI_MAX_WAIT_MS` | 0 | with `--batch`: extra wait for more texts before a batch starts |
 | `--fast-lane` / `OMNI_FAST_LANE` | off | load a second copy of the model for short texts, so a question runs beside a long document instead of waiting for it. About 0.6 GB more memory. Not used with `--batch` |
-| `--fast-lane-bytes` / `OMNI_FAST_LANE_BYTES` | 400 | with `--fast-lane`: texts up to this many bytes may use it |
+| `--fast-lane-bytes` / `OMNI_FAST_LANE_BYTES` | 400 | texts up to this many bytes count as questions: they may use a fast lane and are grouped with each other |
+| `--group-questions` / `OMNI_GROUP_QUESTIONS` | 32 with several threads, 1 with one | most waiting questions to run as one batch. With several threads a batch uses them better. 1 keeps every vector independent of what it was queued with |
+| `--group-documents` / `OMNI_GROUP_DOCUMENTS` | 8 with several threads and a fast lane, else 1 | most waiting documents to run as one batch. At 1, a question never waits for more than one document |
 | `--queue-depth` / `OMNI_QUEUE_DEPTH` | 1024 | texts allowed to wait; more are refused with 503 |
 | `--workers` / `OMNI_WORKERS` | 1 | batches computed at once |
 | `--request-timeout-secs` | 120 | slower requests get 504 |

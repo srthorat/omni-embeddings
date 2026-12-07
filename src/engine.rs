@@ -20,8 +20,12 @@ pub struct EngineConfig {
     pub max_starve: Duration,
     /// Cache: ignore case, spacing and end punctuation when matching.
     pub cache_loose: bool,
-    /// With a fast lane: texts of at most this many bytes may use it.
+    /// Texts of at most this many bytes count as short (questions).
     pub fast_lane_bytes: usize,
+    /// Most short texts run together as one batch. 1: each alone (a vector then never depends on a batch).
+    pub group_short: usize,
+    /// Most long texts run together as one batch. 1: each alone.
+    pub group_long: usize,
     pub request_timeout: Duration,
     pub cache_capacity: u64,
     pub cache_ttl_secs: u64,
@@ -40,6 +44,8 @@ impl Default for EngineConfig {
             max_starve: Duration::from_secs(10),
             cache_loose: false,
             fast_lane_bytes: 400,
+            group_short: 1,
+            group_long: 1,
             request_timeout: Duration::from_secs(120),
             cache_capacity: 100_000,
             cache_ttl_secs: 0,
@@ -69,6 +75,8 @@ impl Engine {
             max_starve: cfg.max_starve,
             cache_loose: cfg.cache_loose,
             fast_lane_bytes: cfg.fast_lane_bytes,
+            group_short: cfg.group_short,
+            group_long: cfg.group_long,
             queue_depth: cfg.queue_depth,
             cache_capacity: cfg.cache_capacity,
             cache_ttl_secs: cfg.cache_ttl_secs,

@@ -30,6 +30,10 @@ struct Args {
     /// Threads ONNX Runtime may use. Default: all cores.
     #[arg(long, env = "OMNI_THREADS")]
     threads: Option<usize>,
+    /// Let the runtime's worker threads sleep between the steps of an inference. Saves CPU while embedding, but with
+    /// several threads a text takes about half as long again.
+    #[arg(long, env = "OMNI_NO_SPIN")]
+    no_spin: bool,
     /// Most padded tokens run through the model at once.
     #[arg(long, env = "MAX_BATCH_TOKENS", default_value_t = 8192)]
     max_batch_tokens: usize,
@@ -46,12 +50,24 @@ struct Args {
     #[arg(long, env = "OMNI_MAX_STARVE_MS", default_value_t = 10_000)]
     max_starve_ms: u64,
     /// Load a second copy of the model for short texts, so a question runs beside a long document instead of waiting for
-    /// it. Costs about 0.6 GB more memory. Not used with --batch.
+    /// it. Costs about 0.65 GB more memory. Not used with --batch. The same as --fast-lanes 1.
     #[arg(long, env = "OMNI_FAST_LANE")]
     fast_lane: bool,
-    /// With --fast-lane: texts of at most this many bytes may use it.
+    /// Extra copies of the model for short texts, one thread each (about 0.65 GB apiece). With several cores, questions
+    /// that arrive together then run side by side instead of one after another.
+    #[arg(long, env = "OMNI_FAST_LANES", default_value_t = 0)]
+    fast_lanes: usize,
+    /// Texts of at most this many bytes count as short (questions): they may use a fast lane and are grouped together.
     #[arg(long, env = "OMNI_FAST_LANE_BYTES", default_value_t = 400)]
     fast_lane_bytes: usize,
+    /// Most questions (short texts) that are waiting together to run as one batch. Default: 32 with several threads,
+    /// 1 with one thread (batching gains nothing there). 1 keeps every vector independent of what it was queued with.
+    #[arg(long, env = "OMNI_GROUP_QUESTIONS")]
+    group_questions: Option<usize>,
+    /// Most documents (long texts) that are waiting together to run as one batch. Default: 8 with several threads and a
+    /// fast lane (questions then run beside the batch), otherwise 1 so a question never waits for more than one document.
+    #[arg(long, env = "OMNI_GROUP_DOCUMENTS")]
+    group_documents: Option<usize>,
     /// Cache: treat texts that differ only in case, spacing or end punctuation as the same text (an approximation).
     #[arg(long, env = "OMNI_CACHE_LOOSE_MATCH")]
     cache_loose_match: bool,
@@ -142,9 +158,10 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let files = ensure_model_files(&args.model_dir, args.offline).await?;
     let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     tracing::info!("loading the model with {threads} threads");
-    let (bt, w, fl) = (args.max_batch_tokens, args.workers, args.fast_lane && !args.batch);
+    let (bt, w, fl) = (args.max_batch_tokens, args.workers, if args.batch { 0 } else { args.fast_lanes.max(usize::from(args.fast_lane)) });
     // loading also runs a self-test embedding: a model that loads but gives bad vectors stops the server here
-    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, w, fl)).await??;
+    let spin = !args.no_spin;
+    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, w, fl, spin)).await??;
     let backend: Arc<dyn Backend> = Arc::new(backend);
     tracing::info!("serving {} — {}", backend.spec().id, backend.describe());
 
@@ -159,6 +176,8 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
             max_starve: Duration::from_millis(args.max_starve_ms),
             cache_loose: args.cache_loose_match,
             fast_lane_bytes: args.fast_lane_bytes,
+            group_short: args.group_questions.unwrap_or(if threads > 1 { 32 } else { 1 }),
+            group_long: args.group_documents.unwrap_or(if threads > 1 && fl > 0 { 8 } else { 1 }),
             queue_depth: args.queue_depth,
             request_timeout: Duration::from_secs(args.request_timeout_secs),
             cache_capacity: args.cache_size,

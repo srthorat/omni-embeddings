@@ -78,8 +78,13 @@ fn rt<E: std::fmt::Display>(e: E) -> LoadError {
 
 impl OnnxBackend {
     /// Load the model and prove it works by embedding a test text. Any problem is an error here, so the server never starts half-working.
-    /// `fast_lane` loads a second copy of the model (about 0.6 GB more memory) so a short text can run beside a long one.
-    pub fn load(files: &ModelFiles, threads: usize, max_batch_tokens: usize, workers: usize, fast_lane: bool) -> Result<Self, LoadError> {
+    /// `fast_lanes` loads that many extra copies of the model, one thread each (about 0.65 GB of memory apiece), so short
+    /// texts can run beside a long one and beside each other.
+    ///
+    /// `spin` keeps the runtime's worker threads awake between the small steps of one inference instead of putting them to
+    /// sleep each time. With several threads that is much faster (18 ms against 28 ms for a short question on 4 cores);
+    /// it uses more CPU while a text is being embedded and none when the server is idle.
+    pub fn load(files: &ModelFiles, threads: usize, max_batch_tokens: usize, workers: usize, fast_lanes: usize, spin: bool) -> Result<Self, LoadError> {
         let cfg = read_json(&files.config)?;
         if cfg["model_type"].as_str() != Some("xlm-roberta") || cfg["hidden_size"].as_u64() != Some(DIMENSION as u64) {
             return Err(LoadError::Model(format!("config.json is not bge-m3 (model_type {:?}, hidden_size {:?})", cfg["model_type"], cfg["hidden_size"])));
@@ -102,7 +107,7 @@ impl OnnxBackend {
 
         // one ONNX Runtime environment per process; it lives as long as the backend
         let env = ort::environment::init().with_name("omni-embeddings").build().map_err(rt)?;
-        let open = || -> Result<Session, LoadError> {
+        let open = |threads: usize| -> Result<Session, LoadError> {
             Session::builder(&env)
                 .map_err(rt)?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -111,10 +116,26 @@ impl OnnxBackend {
                 .map_err(rt)?
                 .with_inter_threads(1)
                 .map_err(rt)?
+                .with_intra_op_spinning(spin && threads > 1)
+                .map_err(rt)?
                 .commit_from_file(&files.model)
                 .map_err(|e| LoadError::Read { file: files.model.display().to_string(), reason: e.to_string() })
         };
-        let session = open()?;
+        // With fast lanes, the main copy of the model is created on a low-priority thread: the runtime's worker threads take
+        // their priority from the thread that creates them, so everything the main lane runs yields the CPU to a fast lane.
+        let session = if fast_lanes > 0 {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        lower_priority();
+                        open(threads)
+                    })
+                    .join()
+                    .unwrap_or_else(|_| Err(LoadError::Runtime("the model-loading thread crashed".into())))
+            })?
+        } else {
+            open(threads)?
+        };
 
         let has_input = |n: &str| session.inputs().iter().any(|i| i.name() == n);
         if !has_input("input_ids") || !has_input("attention_mask") {
@@ -125,8 +146,8 @@ impl OnnxBackend {
         }
 
         let mut sessions = vec![Mutex::new(session)];
-        if fast_lane {
-            sessions.push(Mutex::new(open()?));
+        for _ in 0..fast_lanes {
+            sessions.push(Mutex::new(open(1)?));
         }
         let spec = ModelSpec { id: MODEL_ID.to_string(), dimension: DIMENSION, max_tokens };
         let inner = Arc::new(Inner { _env: env, spec, sessions, tok_truncating, tok_plain, pad_id, max_batch_tokens: max_batch_tokens.max(64), failed: AtomicBool::new(false) });
@@ -179,9 +200,11 @@ impl OnnxBackend {
 
 impl Inner {
     fn run(&self, lane: usize, texts: &[String], truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
+        let started = std::time::Instant::now();
         let cleaned: Vec<&str> = texts.iter().map(|t| clean(t)).collect();
         let tok = if truncate { &self.tok_truncating } else { &self.tok_plain };
         let encs = tok.encode_batch(cleaned, true).map_err(|e| EmbedError::Backend(format!("tokenizer: {e}")))?;
+        let tokenized = started.elapsed();
         let ids: Vec<&[u32]> = encs.iter().map(|e| e.get_ids()).collect();
         let mut out: Vec<Option<Result<Embedded, EmbedError>>> = (0..ids.len()).map(|_| None).collect();
         // A text that is too long is refused on its own: the batch may hold other callers' texts, which must still be embedded.
@@ -216,6 +239,14 @@ impl Inner {
             }
             start = end;
         }
+        tracing::debug!(
+            lane,
+            texts = texts.len(),
+            tokens = ids.iter().map(|v| v.len()).sum::<usize>(),
+            tokenize_ms = tokenized.as_secs_f64() * 1000.0,
+            model_ms = (started.elapsed() - tokenized).as_secs_f64() * 1000.0,
+            "embedded"
+        );
         out.into_iter().map(|o| o.ok_or_else(|| EmbedError::Backend("internal error: a text was not embedded".into()))).collect()
     }
 
@@ -315,7 +346,11 @@ impl Backend for OnnxBackend {
     }
 
     fn describe(&self) -> String {
-        let lane = if self.inner.sessions.len() > 1 { ", with a fast lane for short texts" } else { "" };
+        let lane = match self.inner.sessions.len() - 1 {
+            0 => String::new(),
+            1 => ", with a fast lane for short texts".to_string(),
+            n => format!(", with {n} fast lanes for short texts"),
+        };
         format!("{} int8 on ONNX Runtime, {} dimensions, CLS pooling{lane}", MODEL_ID, DIMENSION)
     }
 }

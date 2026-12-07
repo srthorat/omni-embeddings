@@ -44,8 +44,12 @@ pub struct BatchConfig {
     pub max_starve: Duration,
     /// Cache: treat texts that differ only in case, spacing or end punctuation as the same text.
     pub cache_loose: bool,
-    /// When the backend has a fast lane: texts of at most this many bytes may use it.
+    /// Texts of at most this many bytes count as short (questions): they may use a fast lane and are grouped with each other.
     pub fast_lane_bytes: usize,
+    /// Most short texts run together as one batch in the main lane. 1: each alone.
+    pub group_short: usize,
+    /// Most long texts run together as one batch in the main lane. 1: each alone.
+    pub group_long: usize,
     /// Texts allowed to wait for a batch. More than this is refused with "overloaded" instead of queueing without limit.
     pub queue_depth: usize,
     pub cache_capacity: u64,
@@ -126,8 +130,8 @@ impl Batcher {
             let _guard = AliveGuard(a);
             // texts taken from the queue and not yet started, with when each arrived
             let mut pending: Vec<(tokio::time::Instant, Task)> = Vec::new();
-            // a second copy of the model, kept for short texts (one-at-a-time mode only)
-            let fast = (!cfg.batch && b.lanes() > 1).then(|| Arc::new(Semaphore::new(1)));
+            // extra copies of the model, kept for short texts (one-at-a-time mode only): the lane numbers that are free
+            let fast: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(if cfg.batch { vec![] } else { (1..b.lanes()).rev().collect() }));
             // told whenever a text finishes, so the loop looks again for work it can start
             let freed = Arc::new(Notify::new());
             let mut open = true;
@@ -187,45 +191,64 @@ impl Batcher {
                     }
                 }
                 let mut started = false;
-                // the fast lane: the shortest waiting text, if it is short enough and the lane is free
-                if let Some(lane) = &fast {
-                    let shortest = pending.iter().enumerate().min_by_key(|(_, (_, t))| t.text.len()).map(|(i, (_, t))| (i, t.text.len()));
-                    if let Some((i, len)) = shortest {
-                        if len <= cfg.fast_lane_bytes {
-                            if let Ok(permit) = lane.clone().try_acquire_owned() {
-                                let (_, task) = pending.swap_remove(i);
-                                let (b, c, f, freed) = (b.clone(), c.clone(), f.clone(), freed.clone());
-                                tokio::spawn(async move {
-                                    let truncate = task.truncate;
-                                    run_group(&b, &c, &f, vec![task], truncate, 1).await;
-                                    drop(permit);
-                                    freed.notify_one();
-                                });
-                                started = true;
-                            }
+                // the main lane first (it has every thread, so a lone text is fastest there): shortest first, except that a
+                // text that has waited longer than `max_starve` goes next whatever its length, so long texts are not starved
+                if let Ok(permit) = slots.clone().try_acquire_owned() {
+                    let now = tokio::time::Instant::now();
+                    let oldest = pending.iter().enumerate().min_by_key(|(_, (at, _))| *at).map(|(i, (at, _))| (i, now.duration_since(*at)));
+                    let next = match oldest {
+                        Some((i, waited)) if waited >= cfg.max_starve => i,
+                        _ => pending.iter().enumerate().min_by_key(|(_, (_, t))| t.text.len()).map(|(i, _)| i).unwrap_or(0),
+                    };
+                    let (_, task) = pending.swap_remove(next);
+                    // With several threads, texts of the same kind that are waiting together go as one batch, which uses the
+                    // threads better: short texts (questions) with each other, long ones (documents) with each other, never
+                    // mixed, so a question is not padded to a document's length or held up by one.
+                    let short = task.text.len() <= cfg.fast_lane_bytes;
+                    let limit = if short { cfg.group_short.max(1) } else { cfg.group_long.max(1) };
+                    let truncate = task.truncate;
+                    let mut group = vec![task];
+                    while group.len() < limit {
+                        let more = pending
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, t))| (t.text.len() <= cfg.fast_lane_bytes) == short && t.truncate == truncate)
+                            .min_by_key(|(_, (_, t))| t.text.len())
+                            .map(|(i, _)| i);
+                        match more {
+                            Some(i) => group.push(pending.swap_remove(i).1),
+                            None => break,
                         }
                     }
+                    let (b, c, f, freed) = (b.clone(), c.clone(), f.clone(), freed.clone());
+                    let waiting = pending.len();
+                    tokio::spawn(async move {
+                        let started = tokio::time::Instant::now();
+                        let texts = group.len();
+                        run_group(&b, &c, &f, group, truncate, 0).await;
+                        tracing::debug!(texts, still_waiting = waiting, ms = started.elapsed().as_secs_f64() * 1000.0, "main lane ran a group");
+                        drop(permit);
+                        freed.notify_one();
+                    });
+                    started = true;
                 }
-                // the main lane: shortest first, except that a text that has waited longer than `max_starve` goes next
-                // whatever its length, so long texts are not starved by a stream of short ones
-                if !pending.is_empty() {
-                    if let Ok(permit) = slots.clone().try_acquire_owned() {
-                        let now = tokio::time::Instant::now();
-                        let oldest = pending.iter().enumerate().min_by_key(|(_, (at, _))| *at).map(|(i, (at, _))| (i, now.duration_since(*at)));
-                        let next = match oldest {
-                            Some((i, waited)) if waited >= cfg.max_starve => i,
-                            _ => pending.iter().enumerate().min_by_key(|(_, (_, t))| t.text.len()).map(|(i, _)| i).unwrap_or(0),
-                        };
-                        let (_, task) = pending.swap_remove(next);
-                        let (b, c, f, freed) = (b.clone(), c.clone(), f.clone(), freed.clone());
-                        tokio::spawn(async move {
-                            let truncate = task.truncate;
-                            run_group(&b, &c, &f, vec![task], truncate, 0).await;
-                            drop(permit);
-                            freed.notify_one();
-                        });
-                        started = true;
+                // the fast lanes: while the main lane is busy, short texts run beside it (and beside each other)
+                loop {
+                    let shortest = pending.iter().enumerate().min_by_key(|(_, (_, t))| t.text.len()).map(|(i, (_, t))| (i, t.text.len()));
+                    let Some((i, len)) = shortest else { break };
+                    if len > cfg.fast_lane_bytes {
+                        break;
                     }
+                    let Some(lane) = fast.lock().unwrap_or_else(|p| p.into_inner()).pop() else { break };
+                    let (_, task) = pending.swap_remove(i);
+                    let (b, c, f, freed, fast) = (b.clone(), c.clone(), f.clone(), freed.clone(), fast.clone());
+                    tokio::spawn(async move {
+                        let truncate = task.truncate;
+                        run_group(&b, &c, &f, vec![task], truncate, lane).await;
+                        fast.lock().unwrap_or_else(|p| p.into_inner()).push(lane);
+                        freed.notify_one();
+                    });
+                    started = true;
                 }
                 if !started {
                     // every lane is busy: wait for one to finish or for another text to arrive
