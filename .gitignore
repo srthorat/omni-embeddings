@@ -1,4 +1,5 @@
 /target
+/models
 **/*.rs.bk
 *.swp
 *.DS_Store

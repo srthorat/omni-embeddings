@@ -1,172 +1,162 @@
-use crate::models::ModelSpec;
-use crate::TEIStandardEmbeddingEngine;
+use crate::engine::Engine;
+use crate::error::EmbedError;
+use crate::model::InputKind;
 use axum::{
-    extract::State,
-    response::{IntoResponse, Json},
+    extract::{DefaultBodyLimit, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tower::limit::ConcurrencyLimitLayer;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub engine: Arc<TEIStandardEmbeddingEngine>,
+    pub engine: Arc<Engine>,
+    /// When set, every route except /health needs `Authorization: Bearer <key>`.
+    pub api_key: Option<Arc<str>>,
 }
 
-pub fn create_router(engine: Arc<TEIStandardEmbeddingEngine>) -> Router {
+pub struct RouterConfig {
+    pub api_key: Option<String>,
+    pub max_body_bytes: usize,
+    pub max_concurrent_requests: usize,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self { api_key: None, max_body_bytes: 8 * 1024 * 1024, max_concurrent_requests: 256 }
+    }
+}
+
+pub fn create_router(engine: Arc<Engine>, cfg: RouterConfig) -> Router {
+    let state = AppState { engine, api_key: cfg.api_key.map(|k| k.into()) };
     Router::new()
-        .route("/health", get(health_check))
-        .route("/v1/embeddings", post(create_embeddings))
+        .route("/health", get(health))
+        .route("/v1/embeddings", post(openai_embeddings))
         .route("/embed", post(tei_embed))
-        .route("/models", get(list_models))
-        .route("/v1/models", get(list_models))
-        .with_state(AppState { engine })
+        .route("/models", get(models))
+        .route("/v1/models", get(models))
+        .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
+        .layer(ConcurrencyLimitLayer::new(cfg.max_concurrent_requests))
+        .with_state(state)
 }
 
-async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
-    let (hits, misses, entries) = state.engine.batcher.cache.stats();
-    let hit_rate = state.engine.batcher.cache.hit_rate();
-    let model = &state.engine.batcher.model_spec;
-
-    Json(serde_json::json!({
-        "status": "healthy",
-        "runtime": "native-rust-omni-embeddings",
-        "model_id": model.id,
-        "model_name": model.name,
-        "dimension": model.default_dimension,
-        "max_context": model.max_context_length,
-        "cache": {
-            "type": "W-TinyLFU (Moka)",
-            "entries": entries,
-            "hits": hits,
-            "misses": misses,
-            "hit_rate": format!("{:.1}%", hit_rate)
+async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(key) = &state.api_key {
+        if req.uri().path() != "/health" {
+            let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+            // constant-time compare, so response time does not leak how much of the key matched
+            let ok = given.map(|g| g.len() == key.len() && g.bytes().zip(key.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0).unwrap_or(false);
+            if !ok {
+                return EmbedError::Unauthorized.into_response();
+            }
         }
-    }))
+    }
+    next.run(req).await
+}
+
+async fn health(State(state): State<AppState>) -> Response {
+    let spec = state.engine.spec();
+    let ready = state.engine.batcher.backend.ready().await;
+    state.engine.batcher.cache.sync().await;
+    let (hits, misses, entries) = state.engine.batcher.cache.stats();
+    let total = hits + misses;
+    let body = serde_json::json!({
+        "status": if ready.is_ok() { "ready" } else { "unavailable" },
+        "error": ready.as_ref().err().map(|e| e.to_string()),
+        "backend": state.engine.batcher.backend.describe(),
+        "model_id": spec.id,
+        "dimension": spec.dimension,
+        "max_tokens": spec.max_tokens,
+        "cache": {"entries": entries, "hits": hits, "misses": misses, "hit_rate": if total > 0 { hits as f64 / total as f64 } else { 0.0 }},
+    });
+    let code = if ready.is_ok() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (code, Json(body)).into_response()
+}
+
+async fn models(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let spec = state.engine.spec();
+    Json(serde_json::json!({"object": "list", "data": [{"id": spec.id, "object": "model", "owned_by": "local", "dimension": spec.dimension,
+        "max_tokens": spec.max_tokens, "pooling": spec.pooling, "supported_dimensions": std::iter::once(spec.dimension).chain(spec.matryoshka_dims.iter().copied()).collect::<Vec<_>>(),
+        "query_prefix": spec.query_prefix, "passage_prefix": spec.passage_prefix}]}))
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-pub enum InputText {
-    Single(String),
-    Multiple(Vec<String>),
+enum OneOrMany {
+    One(String),
+    Many(Vec<serde_json::Value>),
 }
 
-#[derive(Deserialize)]
-pub struct OpenAIEmbeddingRequest {
-    pub input: InputText,
-    pub model: Option<String>,
-    pub dimensions: Option<usize>,
-}
-
-#[derive(Serialize)]
-pub struct OpenAIEmbeddingItem {
-    pub object: String,
-    pub index: usize,
-    pub embedding: Vec<f32>,
-}
-
-#[derive(Serialize)]
-pub struct OpenAIEmbeddingResponse {
-    pub object: String,
-    pub data: Vec<OpenAIEmbeddingItem>,
-    pub model: String,
-    pub usage: serde_json::Value,
-}
-
-async fn create_embeddings(
-    State(state): State<AppState>,
-    Json(payload): Json<OpenAIEmbeddingRequest>,
-) -> impl IntoResponse {
-    let texts = match payload.input {
-        InputText::Single(t) => vec![t],
-        InputText::Multiple(list) => list,
-    };
-
-    let total_tokens: usize = texts.iter().map(|t| t.split_whitespace().count()).sum();
-    let vectors = match state.engine.embed_batch_with_dimensions(&texts, payload.dimensions).await {
-        Ok(v) => v,
-        Err(e) => return backend_failed(e),
-    };
-
-    let data: Vec<OpenAIEmbeddingItem> = vectors
-        .into_iter()
-        .enumerate()
-        .map(|(index, embedding)| OpenAIEmbeddingItem {
-            object: "embedding".to_string(),
-            index,
-            embedding,
-        })
-        .collect();
-
-    Json(OpenAIEmbeddingResponse {
-        object: "list".to_string(),
-        data,
-        model: payload.model.unwrap_or_else(|| state.engine.batcher.model_spec.id.clone()),
-        usage: serde_json::json!({
-            "prompt_tokens": total_tokens,
-            "total_tokens": total_tokens
-        }),
-    })
-    .into_response()
-}
-
-/// A failed embedding is an error the caller can see, never a placeholder vector.
-fn backend_failed(e: anyhow::Error) -> axum::response::Response {
-    (
-        axum::http::StatusCode::BAD_GATEWAY,
-        Json(serde_json::json!({"error": {"message": e.to_string(), "type": "backend_unavailable"}})),
-    )
-        .into_response()
-}
-
-#[derive(Deserialize)]
-pub struct TEIEmbedRequest {
-    pub inputs: serde_json::Value,
-    #[serde(default)]
-    pub normalize: bool,
-    #[serde(default)]
-    pub truncate: bool,
-}
-
-async fn tei_embed(
-    State(state): State<AppState>,
-    Json(payload): Json<TEIEmbedRequest>,
-) -> impl IntoResponse {
-    let texts: Vec<String> = if let Some(s) = payload.inputs.as_str() {
-        vec![s.to_string()]
-    } else if let Some(arr) = payload.inputs.as_array() {
-        arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
-    } else {
-        vec![]
-    };
-
-    match state.engine.embed_batch(&texts).await {
-        Ok(vectors) => Json(vectors).into_response(),
-        Err(e) => backend_failed(e),
+fn strings(input: OneOrMany) -> Result<Vec<String>, EmbedError> {
+    match input {
+        OneOrMany::One(s) => Ok(vec![s]),
+        OneOrMany::Many(list) => list
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                serde_json::Value::String(s) => Ok(s),
+                _ => Err(EmbedError::BadRequest(format!("input {i} is not a string"))),
+            })
+            .collect(),
     }
 }
 
-async fn list_models() -> impl IntoResponse {
-    let models = ModelSpec::all_models();
-    let data: Vec<serde_json::Value> = models
-        .into_iter()
-        .map(|m| {
-            serde_json::json!({
-                "id": m.id,
-                "object": "model",
-                "name": m.name,
-                "dimension": m.default_dimension,
-                "supported_dimensions": m.supported_dimensions,
-                "max_context": m.max_context_length,
-                "parameters_m": m.parameter_count_millions
-            })
-        })
-        .collect();
+#[derive(Deserialize)]
+struct OpenAIRequest {
+    input: OneOrMany,
+    model: Option<String>,
+    dimensions: Option<usize>,
+    /// Extension: "query" or "passage" (default). Models such as e5 need to know which.
+    input_type: Option<String>,
+    /// Extension: cut a text that is too long instead of refusing it (default: refuse).
+    #[serde(default)]
+    truncate: bool,
+}
 
-    Json(serde_json::json!({
-        "object": "list",
-        "data": data
-    }))
+#[derive(Serialize)]
+struct OpenAIItem {
+    object: &'static str,
+    index: usize,
+    embedding: Vec<f32>,
+}
+
+async fn openai_embeddings(State(state): State<AppState>, Json(req): Json<OpenAIRequest>) -> Result<Json<serde_json::Value>, EmbedError> {
+    let served = state.engine.spec().id.clone();
+    if let Some(m) = &req.model {
+        if m != &served {
+            return Err(EmbedError::NotFound(format!("this server serves {served:?}, not {m:?}")));
+        }
+    }
+    let out = state.engine.embed(strings(req.input)?, InputKind::parse(req.input_type.as_deref())?, req.dimensions, true, req.truncate).await?;
+    let data: Vec<OpenAIItem> = out.vectors.into_iter().enumerate().map(|(index, embedding)| OpenAIItem { object: "embedding", index, embedding }).collect();
+    Ok(Json(serde_json::json!({
+        "object": "list", "data": data, "model": served,
+        "usage": {"prompt_tokens": out.tokens, "total_tokens": out.tokens},
+    })))
+}
+
+#[derive(Deserialize)]
+struct TeiRequest {
+    inputs: OneOrMany,
+    #[serde(default = "yes")]
+    normalize: bool,
+    #[serde(default)]
+    truncate: bool,
+    input_type: Option<String>,
+    dimensions: Option<usize>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+async fn tei_embed(State(state): State<AppState>, Json(req): Json<TeiRequest>) -> Result<Json<Vec<Vec<f32>>>, EmbedError> {
+    let out = state.engine.embed(strings(req.inputs)?, InputKind::parse(req.input_type.as_deref())?, req.dimensions, req.normalize, req.truncate).await?;
+    Ok(Json(out.vectors))
 }

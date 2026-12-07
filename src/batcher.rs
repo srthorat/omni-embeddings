@@ -1,168 +1,109 @@
-use crate::cache::MokaVectorCache;
-use crate::models::ModelSpec;
-use crate::ragged::RaggedBatch;
-use std::sync::Arc;
+use crate::backend::Backend;
+use crate::cache::{Entry, VectorCache};
+use crate::error::EmbedError;
+use crate::model::InputKind;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-/// Request sent into the continuous dynamic batching queue
-pub struct EmbeddingTask {
-    pub text: String,
-    pub tokens: Vec<u32>,
-    pub dimensions: Option<usize>,
-    pub response_tx: oneshot::Sender<Result<Vec<f32>, String>>,
+type Waiter = oneshot::Sender<Result<Entry, EmbedError>>;
+
+struct Task {
+    key: String,
+    text: String,
+    kind: InputKind,
+    truncate: bool,
 }
 
-/// Continuous Token-Level Dynamic Batcher with Production Moka Cache & Model Routing
-pub struct DynamicBatcher {
-    task_tx: mpsc::Sender<EmbeddingTask>,
-    pub cache: Arc<MokaVectorCache>,
-    pub model_spec: Arc<ModelSpec>,
+/// Collects texts that arrive close together into one backend call, answers repeats from the cache,
+/// and makes concurrent requests for the same new text share one computation.
+pub struct Batcher {
+    pub backend: Arc<dyn Backend>,
+    pub cache: VectorCache,
+    tx: mpsc::Sender<Task>,
+    inflight: Arc<Mutex<HashMap<String, Vec<Waiter>>>>,
 }
 
-impl DynamicBatcher {
-    pub fn new(max_batch_tokens: usize, max_batch_size: usize, model_spec: ModelSpec) -> Self {
-        let url = std::env::var("OMNI_BACKEND_URL").unwrap_or_else(|_| "http://127.0.0.1:8082/embed".to_string());
-        Self::with_backend(max_batch_tokens, max_batch_size, model_spec, url)
-    }
+#[derive(Clone, Copy)]
+pub struct BatchConfig {
+    pub max_batch_size: usize,
+    /// How long to wait for more texts after the first one arrives.
+    pub max_wait: Duration,
+    pub cache_capacity: u64,
+    pub cache_ttl_secs: u64,
+}
 
-    /// Like `new`, but with the backend's /embed URL given explicitly (tests, or several backends in one process).
-    pub fn with_backend(max_batch_tokens: usize, max_batch_size: usize, model_spec: ModelSpec, backend_url: String) -> Self {
-        let (task_tx, mut task_rx) = mpsc::channel::<EmbeddingTask>(2048);
-        let cache = Arc::new(MokaVectorCache::default());
-        let cache_worker = cache.clone();
-        let spec_arc = Arc::new(model_spec);
-        let spec_worker = spec_arc.clone();
+impl Batcher {
+    pub fn new(backend: Arc<dyn Backend>, cfg: BatchConfig) -> Self {
+        let (tx, mut rx) = mpsc::channel::<Task>(4096);
+        let cache = VectorCache::new(&backend.spec().id, cfg.cache_capacity, cfg.cache_ttl_secs);
+        let inflight: Arc<Mutex<HashMap<String, Vec<Waiter>>>> = Arc::default();
 
-        let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
-
-        // Spawn high-priority background dynamic batching worker loop
+        let (b, c, f) = (backend.clone(), cache.clone(), inflight.clone());
         tokio::spawn(async move {
-            let mut batch_tasks: Vec<EmbeddingTask> = Vec::with_capacity(max_batch_size);
-            let mut current_tokens = 0;
-
-            loop {
-                // Wait for at least one task
-                let first_task = match task_rx.recv().await {
-                    Some(t) => t,
-                    None => break, // Channel closed
-                };
-
-                current_tokens += first_task.tokens.len();
-                batch_tasks.push(first_task);
-
-                // Drain remaining pending tasks without blocking, up to limits
-                while batch_tasks.len() < max_batch_size && current_tokens < max_batch_tokens {
-                    match task_rx.try_recv() {
-                        Ok(task) => {
-                            current_tokens += task.tokens.len();
-                            batch_tasks.push(task);
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+            while let Some(first) = rx.recv().await {
+                let mut tasks = vec![first];
+                let deadline = tokio::time::Instant::now() + cfg.max_wait;
+                while tasks.len() < cfg.max_batch_size {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(t)) => tasks.push(t),
+                        _ => break,
                     }
                 }
-
-                let texts: Vec<String> = batch_tasks.iter().map(|t| t.text.clone()).collect();
-                let sequences: Vec<Vec<u32>> = batch_tasks.iter().map(|t| t.tokens.clone()).collect();
-                let dimensions: Vec<Option<usize>> = batch_tasks.iter().map(|t| t.dimensions).collect();
-                let ragged = RaggedBatch::from_token_sequences(&sequences);
-
-                // Execute forward pass. A failed pass is reported to every waiting caller and is never cached.
-                let results = Self::execute_forward_pass(&http_client, &backend_url, &texts, &spec_worker).await;
-                let _ = &ragged;
-
-                match results {
-                    Ok(vectors) => {
-                        for ((task, raw_vector), target_dim) in batch_tasks.drain(..).zip(vectors).zip(dimensions) {
-                            // Populate Moka cache with full base vector
-                            cache_worker.insert(&task.text, raw_vector.clone()).await;
-                            // Apply Matryoshka dimension scaling if requested
-                            let final_vector = spec_worker.apply_matryoshka_dimension(raw_vector, target_dim);
-                            let _ = task.response_tx.send(Ok(final_vector));
-                        }
-                    }
-                    Err(reason) => {
-                        tracing::error!("embedding backend failed: {reason}");
-                        for task in batch_tasks.drain(..) {
-                            let _ = task.response_tx.send(Err(reason.clone()));
-                        }
-                    }
+                // one backend call per (kind, truncate): they change what the backend does with the text
+                let mut groups: HashMap<(InputKind, bool), Vec<Task>> = HashMap::new();
+                for t in tasks {
+                    groups.entry((t.kind, t.truncate)).or_default().push(t);
                 }
-                current_tokens = 0;
+                for ((kind, truncate), group) in groups {
+                    let (b, c, f) = (b.clone(), c.clone(), f.clone());
+                    tokio::spawn(async move {
+                        let texts: Vec<String> = group.iter().map(|t| t.text.clone()).collect();
+                        let result = b.embed(texts, kind, truncate).await;
+                        let result = match result {
+                            Ok(v) if v.len() != group.len() => Err(EmbedError::Backend(format!("backend returned {} results for {} texts", v.len(), group.len()))),
+                            other => other,
+                        };
+                        for (i, task) in group.into_iter().enumerate() {
+                            let outcome = match &result {
+                                Ok(v) => Ok(Entry { vector: Arc::new(v[i].vector.clone()), tokens: v[i].tokens }),
+                                Err(e) => Err(e.clone()),
+                            };
+                            if let Ok(entry) = &outcome {
+                                c.insert(task.key.clone(), entry.clone()).await;
+                            } else if let Err(e) = &outcome {
+                                tracing::error!("embedding failed: {e}");
+                            }
+                            let waiters = f.lock().expect("inflight lock").remove(&task.key).unwrap_or_default();
+                            for w in waiters {
+                                let _ = w.send(outcome.clone());
+                            }
+                        }
+                    });
+                }
             }
         });
-
-        Self {
-            task_tx,
-            cache,
-            model_spec: spec_arc,
-        }
+        Self { backend, cache, tx, inflight }
     }
 
-    /// Enqueue an embedding task and wait for its completion vector
-    /// Checks W-TinyLFU Moka Cache first for sub-microsecond instant return (<0.1 µs)
-    pub async fn submit(
-        &self,
-        text: String,
-        tokens: Vec<u32>,
-        dimensions: Option<usize>,
-    ) -> anyhow::Result<Vec<f32>> {
-        // 1. Instant Moka Cache Check (<0.1 µs)
-        if let Some(cached_vector) = self.cache.get(&text).await {
-            let final_vector = self.model_spec.apply_matryoshka_dimension(cached_vector, dimensions);
-            return Ok(final_vector);
+    /// Embed one text. Cache hit: no computation. Same text already being computed: share that result.
+    pub async fn submit(&self, text: String, kind: InputKind, truncate: bool) -> Result<Entry, EmbedError> {
+        let key = self.cache.key(kind, truncate, &text);
+        if let Some(hit) = self.cache.get(&key).await {
+            return Ok(hit);
         }
-
-        // 2. Cold path: enqueue into continuous ragged dynamic batcher
-        let (response_tx, response_rx) = oneshot::channel();
-        self.task_tx
-            .send(EmbeddingTask {
-                text,
-                tokens,
-                dimensions,
-                response_tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("Batcher queue disconnected"))?;
-
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("Embedding task cancelled"))?
-            .map_err(|reason| anyhow::anyhow!("embedding backend failed: {reason}"))
-    }
-
-    /// Ask the backend (a TEI-compatible /embed server) for one vector per text.
-    /// Any failure is an error: returning a made-up vector would let a broken backend index every chunk
-    /// with the same vector and make search return arbitrary results without any sign of trouble.
-    async fn execute_forward_pass(
-        client: &reqwest::Client,
-        url: &str,
-        texts: &[String],
-        model_spec: &ModelSpec,
-    ) -> Result<Vec<Vec<f32>>, String> {
-        let payload = serde_json::json!({
-            "inputs": texts,
-            "model": model_spec.id
-        });
-        let resp = client.post(url).json(&payload).send().await.map_err(|e| format!("backend unreachable: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("backend answered {}", resp.status()));
+        let (tx, rx) = oneshot::channel();
+        let first = {
+            let mut map = self.inflight.lock().expect("inflight lock");
+            let slot = map.entry(key.clone()).or_default();
+            slot.push(tx);
+            slot.len() == 1
+        };
+        if first && self.tx.send(Task { key: key.clone(), text, kind, truncate }).await.is_err() {
+            self.inflight.lock().expect("inflight lock").remove(&key);
+            return Err(EmbedError::Unavailable("batching queue is closed".into()));
         }
-        let vectors = resp.json::<Vec<Vec<f32>>>().await.map_err(|e| format!("backend reply is not a list of vectors: {e}"))?;
-        if vectors.len() != texts.len() {
-            return Err(format!("backend returned {} vectors for {} texts", vectors.len(), texts.len()));
-        }
-        for v in &vectors {
-            if v.len() != model_spec.default_dimension {
-                return Err(format!("backend returned a {}-dimension vector, expected {}", v.len(), model_spec.default_dimension));
-            }
-            if v.iter().any(|x| !x.is_finite()) {
-                return Err("backend returned a non-finite value".to_string());
-            }
-        }
-        Ok(vectors)
+        rx.await.map_err(|_| EmbedError::Unavailable("embedding task was dropped".into()))?
     }
 }
