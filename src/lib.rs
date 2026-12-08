@@ -13,6 +13,7 @@ pub mod error;
 pub mod model;
 pub mod onnx;
 pub mod routes;
+pub mod trim;
 
 pub use engine::{Engine, EngineConfig};
 pub use error::EmbedError;

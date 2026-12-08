@@ -22,7 +22,7 @@ fn backend() -> &'static OnnxBackend {
         std::thread::spawn(|| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let files = rt.block_on(ensure_model_files(&dir(), true)).expect("model files are present and intact");
-            OnnxBackend::load(&files, 4, 8192, 1, true).expect("model loads")
+            OnnxBackend::load(&files, 4, 8192, 1, true, true).expect("model loads")
         })
         .join()
         .expect("loading thread")
@@ -54,6 +54,8 @@ fn reference(path: &str) -> Vec<(String, Vec<f32>)> {
 #[tokio::test]
 #[ignore = "needs the model files"]
 async fn matches_python_onnxruntime_on_the_same_file() {
+    // the reference computes every token in the last layer; this server computes the first only, and must still agree
+    assert!(backend().is_trimmed(), "the last layer should have been trimmed for this model file");
     for (text, want) in reference("tests/reference-bge-m3-int8.json") {
         let out = embed(&[text.as_str()], true).await.unwrap();
         let cos = cosine(&out[0].vector, &want);
@@ -137,11 +139,11 @@ fn loading_a_broken_model_is_a_clear_error_not_a_panic() {
     std::fs::write(bad.join("model_int8.onnx"), b"this is not an onnx file").unwrap();
     let files = ModelFiles { model: bad.join("model_int8.onnx"), tokenizer: good.join("tokenizer.json"), config: good.join("config.json") };
     // another test may already hold the process's one ONNX environment; either way this must return an error
-    let err = OnnxBackend::load(&files, 1, 1024, 0, true).err().expect("a broken model must not load");
+    let err = OnnxBackend::load(&files, 1, 1024, 0, true, true).err().expect("a broken model must not load");
     assert!(matches!(err, LoadError::Read { .. } | LoadError::Runtime(_)), "{err}");
     let missing = ModelFiles { model: good.join("nope.onnx"), tokenizer: good.join("tokenizer.json"), config: good.join("config.json") };
-    assert!(OnnxBackend::load(&missing, 1, 1024, 0, true).is_err());
+    assert!(OnnxBackend::load(&missing, 1, 1024, 0, true, true).is_err());
     let no_cfg = ModelFiles { model: good.join("model_int8.onnx"), tokenizer: good.join("tokenizer.json"), config: bad.join("nothing.json") };
-    assert!(matches!(OnnxBackend::load(&no_cfg, 1, 1024, 0, true).err(), Some(LoadError::Read { .. })));
+    assert!(matches!(OnnxBackend::load(&no_cfg, 1, 1024, 0, true, true).err(), Some(LoadError::Read { .. })));
     let _ = std::fs::remove_dir_all(&bad);
 }

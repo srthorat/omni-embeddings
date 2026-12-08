@@ -24,7 +24,7 @@ bge-m3 uses no query/passage prefixes. `input_type` is accepted (`query` or `pas
 
 ## Measured
 
-4-core VM, 4 threads, release build, every text unique (the cache never answers). `scripts/bench.py` reproduces these.
+4-core VM, 4 threads, release build, every text unique (the cache never answers), measured on an earlier build. `scripts/bench.py` reproduces these.
 
 | | |
 |---|---|
@@ -35,28 +35,31 @@ bge-m3 uses no query/passage prefixes. `input_type` is accepted (`query` or `pas
 | Memory | ~1.5 GB resident |
 | Binary | 34 MB (the model file is separate, 568 MB) |
 
-### One core, against Hugging Face TEI 1.10 running the same int8 file
+### One CPU, against Hugging Face TEI 1.10 running the same int8 file
 
-One CPU core (Docker on an Apple M1 Pro, container pinned to one core), every text unique unless stated. Two rounds each.
+Each server in a container pinned to one CPU of an otherwise idle AWS VM (Intel Xeon Platinum 8275CL, x86-64), defaults on both sides, both given identical texts, every text unique unless stated. Lone questions were sent to the two servers alternately, request by request (300 each, two passes); the other rows are alternating rounds.
 
 | | Omni-Embeddings | TEI 1.10 |
 |---|---|---|
-| New query, one at a time (median) | 51–58 ms | 50–53 ms |
-| New queries, 4 callers at once | 19 /s | 19–21 /s |
-| New passages (~90 words), batches of 24 | 2.4 /s | 2.6 /s |
-| A question asked while a bulk indexing job is running (median / p95) | 0.28 s / 0.31 s | 3.1–3.7 s / 3.4–4.2 s |
-| The same, with `--fast-lane` (1.8 GB of memory) | 0.07 s / 0.09 s | |
-| Passages indexed meanwhile | 2.1 /s (1.9 /s with `--fast-lane`) | 2.0–2.4 /s |
-| The same query again | 1.6–2.1 ms | 36 ms |
-| The same texts again after a restart (with `--cache-file`) | 1.7 ms a query | recomputed |
-| Memory | 1.2–1.5 GB (1.8 GB with `--fast-lane`) | 10.1 GB |
-| Start-up to ready | 2–3 s | about 14 min |
+| New question, one at a time (median) | 66–67 ms | 71 ms |
+| The same, 95th percentile | 82–83 ms | 87–88 ms |
+| New questions, 4 callers at once | 13.9–14.2 /s | 13.6–13.7 /s |
+| New questions, 16 callers at once | 13.5–13.9 /s | 12.6–12.8 /s |
+| The same, 95th-percentile wait | 1.2 s | 1.3 s |
+| New passages (~90 words), batches of 24 | 2.5 /s | 2.3 /s |
+| A question asked while a bulk indexing job is running (median / p95) | 0.28 s / 0.29 s | 3.4 s / 3.5 s |
+| Passages indexed meanwhile | 2.2 /s | 2.2 /s (2.5% more) |
+| The same question again | 0.7 ms | 53 ms |
+| Memory | 1.3 GB | 9.8 GB |
+| Start-up to ready | a few seconds | about 2.5 min |
 
-For a text neither server has seen, both run the same model file on ONNX Runtime and take the same time (about 52 ms inside either server). Omni is ahead where it does less work or orders it better: repeated text (cache), restarts (cache file), and questions that arrive while documents are being indexed (one text at a time, shortest first, where TEI serves padded batches in arrival order; with `--fast-lane` the question runs beside the document on a second copy of the model, whose thread has priority). Vectors from the two servers differ slightly (cosine about 0.99) because they bundle different ONNX Runtime versions; index and query with the same server.
+Both servers run the same model file on ONNX Runtime, and Omni's own code adds about 0.25 ms to a request. It is ahead on new text because it does less arithmetic: the last layer computes only the first token, the one the vector is taken from (`--full-last-layer` turns that off), and texts run one at a time, so nothing is padded to a longer neighbour. It is far ahead where it does no model work at all (a repeated text, a restart with `--cache-file`) and where it orders the work: a question goes ahead of waiting documents, which costs the indexing job about 2.5% of its speed while questions are arriving. Vectors from the two servers differ slightly (cosine about 0.99); index and query with the same server.
+
+Measure on your own machine before quoting these: on a busy laptop (Docker on an Apple M1 Pro) the same comparison showed the new-text rows level, because gaps of a few percent were smaller than the machine's noise. When comparing servers, give both exactly the same texts: one token more or less changes the time of a short question by several percent.
 
 ### Four cores, against TEI 1.10 running the same int8 file
 
-Defaults on both sides, container pinned to 4 cores (Docker on an Apple M1 Pro), five alternating rounds, every text unique unless stated.
+Measured on an earlier build (before the last layer was trimmed and before questions were served in arrival order). Defaults on both sides, container pinned to 4 cores (Docker on an Apple M1 Pro), five alternating rounds, every text unique unless stated.
 
 | | Omni-Embeddings | TEI 1.10 |
 |---|---|---|
@@ -81,12 +84,13 @@ Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hi
 | `--host` / `HOST`, `--port` / `PORT` | `127.0.0.1`, `8000` | binds loopback by default |
 | `--api-key` / `OMNI_API_KEY` | none | bearer token required on every route except `/health` |
 | `--threads` / `OMNI_THREADS` | all cores | ONNX Runtime threads |
+| `--full-last-layer` / `OMNI_FULL_LAST_LAYER` | off | compute every token in the model's last layer, as the file is written. By default only the first token is computed there, because the vector is that token's output alone: a few percent less work per text. The vector differs very slightly between the two settings (cosine about 0.9995), so index and query with the same one |
 | `--no-spin` / `OMNI_NO_SPIN` | off | let the runtime's worker threads sleep between the steps of an inference: less CPU while embedding, but with several threads a text takes about half as long again |
 | `--fast-lanes` / `OMNI_FAST_LANES` | 0 | extra copies of the model for short texts, one thread each (about 0.65 GB apiece): with several cores, questions that arrive together run side by side |
 | `--max-batch-tokens` / `MAX_BATCH_TOKENS` | 8192 | most padded tokens run through the model at once |
 | `--max-batch-size` / `MAX_BATCH_SIZE` | 64 | most texts in one batch |
-| `--batch` / `OMNI_BATCH` | off | off: texts run one at a time, shortest first, so a question is not kept behind a long document and a vector never depends on what it was batched with. on: texts waiting together run as one padded batch (may help with many cores) |
-| `--max-starve-ms` / `OMNI_MAX_STARVE_MS` | 10000 | without `--batch`: a text that has waited this long goes next whatever its length |
+| `--batch` / `OMNI_BATCH` | off | off: texts run one at a time, questions (in the order they arrived) ahead of documents (shortest first), so a question is not kept behind a long document and a vector never depends on what it was batched with. on: texts waiting together run as one padded batch (may help with many cores) |
+| `--max-starve-ms` / `OMNI_MAX_STARVE_MS` | 10000 | without `--batch`: a text that has waited this long goes next, whatever it is. It bounds how long a document can be overtaken by questions and by shorter documents |
 | `--max-wait-ms` / `OMNI_MAX_WAIT_MS` | 0 | with `--batch`: extra wait for more texts before a batch starts |
 | `--fast-lane` / `OMNI_FAST_LANE` | off | load a second copy of the model for short texts, so a question runs beside a long document instead of waiting for it. About 0.6 GB more memory. Not used with `--batch` |
 | `--short-tokens` / `OMNI_SHORT_TOKENS` | 64 | texts up to this many tokens count as questions: they may use a fast lane and are grouped with each other |

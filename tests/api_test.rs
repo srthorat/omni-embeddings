@@ -78,7 +78,7 @@ async fn in_batch_mode_a_lone_text_starts_at_once_and_texts_arriving_while_the_m
 #[tokio::test]
 async fn a_short_question_overtakes_long_documents_and_each_text_runs_alone() {
     let mock = Mock::slow(Duration::from_millis(60));
-    let app = app(mock.clone());
+    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { short_tokens: 8, ..Default::default() });
     let doc = |i: usize| format!("a long document number {i} {}", "with many more words ".repeat(4));
     // an indexing job sends three documents; the model starts on the first
     let docs = tokio::spawn({
@@ -509,9 +509,10 @@ async fn a_question_is_seen_at_once_however_many_documents_are_waiting() {
 }
 
 #[tokio::test]
-async fn the_queue_is_ordered_by_tokens_not_by_bytes() {
+async fn documents_are_ordered_by_tokens_not_by_bytes() {
     let mock = Mock::slow(Duration::from_millis(60));
-    let app = app(mock.clone());
+    // with a limit of one token, both texts below count as documents
+    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { short_tokens: 1, ..Default::default() });
     let busy = tokio::spawn({
         let app = app.clone();
         async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": ["keeps the model busy"]}), None).await.0 }
@@ -528,6 +529,28 @@ async fn the_queue_is_ordered_by_tokens_not_by_bytes() {
     assert_eq!(busy.await.unwrap(), StatusCode::OK);
     let order: Vec<String> = mock.calls.lock().unwrap().iter().map(|c| c.1[0].clone()).collect();
     assert_eq!(order[1], two_long_words, "two tokens go before ten, whatever their size in bytes");
+}
+
+#[tokio::test]
+async fn questions_are_answered_in_the_order_they_arrived() {
+    let mock = Mock::slow(Duration::from_millis(60));
+    let app = app(mock.clone());
+    let busy = tokio::spawn({
+        let app = app.clone();
+        async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": ["keeps the model busy"]}), None).await.0 }
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    // the longer question arrives first; a shorter one that arrives after it must not overtake it
+    let longer = tokio::spawn({
+        let app = app.clone();
+        async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": ["a question of nine words that came in first"]}), None).await.0 }
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["came second"]}), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((busy.await.unwrap(), longer.await.unwrap()), (StatusCode::OK, StatusCode::OK));
+    let order: Vec<String> = mock.calls.lock().unwrap().iter().map(|c| c.1[0].clone()).collect();
+    assert_eq!(order, ["keeps the model busy", "a question of nine words that came in first", "came second"]);
 }
 
 #[tokio::test]

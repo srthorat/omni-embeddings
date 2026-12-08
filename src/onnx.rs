@@ -24,7 +24,6 @@ pub enum LoadError {
 }
 
 struct Inner {
-    _env: ort::environment::Environment,
     spec: ModelSpec,
     /// One loaded copy of the model per lane. A copy runs one batch at a time.
     sessions: Vec<Mutex<Session>>,
@@ -35,6 +34,8 @@ struct Inner {
     pad_id: i64,
     /// Most padded tokens (batch size times the longest text) run through the model at once.
     max_batch_tokens: usize,
+    /// The last layer computes the first token only, so the model returns one token per text.
+    trimmed: bool,
     /// Set when inference panicked or the runtime reported it is unusable. The server then stops serving and exits for its supervisor to restart.
     failed: AtomicBool,
 }
@@ -80,7 +81,10 @@ impl OnnxBackend {
     /// `spin` keeps the runtime's worker threads awake between the small steps of one inference instead of putting them to
     /// sleep each time. With several threads that is much faster (18 ms against 28 ms for a short question on 4 cores);
     /// it uses more CPU while a text is being embedded and none when the server is idle.
-    pub fn load(files: &ModelFiles, threads: usize, max_batch_tokens: usize, fast_lanes: usize, spin: bool) -> Result<Self, LoadError> {
+    ///
+    /// `trim` makes the last layer compute only the first token, the one the vector is taken from (see `trim.rs`): a few
+    /// percent less work for every text. If the file is not laid out as expected the model runs untrimmed, with a warning.
+    pub fn load(files: &ModelFiles, threads: usize, max_batch_tokens: usize, fast_lanes: usize, spin: bool, trim: bool) -> Result<Self, LoadError> {
         let cfg = read_json(&files.config)?;
         if cfg["model_type"].as_str() != Some("xlm-roberta") || cfg["hidden_size"].as_u64() != Some(DIMENSION as u64) {
             return Err(LoadError::Model(format!("config.json is not bge-m3 (model_type {:?}, hidden_size {:?})", cfg["model_type"], cfg["hidden_size"])));
@@ -101,10 +105,23 @@ impl OnnxBackend {
             .with_truncation(Some(TruncationParams { max_length: max_tokens, ..Default::default() }))
             .map_err(|e| LoadError::Model(format!("tokenizer: {e}")))?;
 
-        // one ONNX Runtime environment per process; it lives as long as the backend
-        let env = ort::environment::init().with_name("omni-embeddings").build().map_err(rt)?;
+        // one ONNX Runtime environment per process, created with the first session (false: it was already set, by a test)
+        let _ = ort::init().with_name("omni-embeddings").commit();
+        let trimmed: Option<Vec<u8>> = if trim {
+            let layers = cfg["num_hidden_layers"].as_u64().unwrap_or(0) as usize;
+            let original = std::fs::read(&files.model).map_err(|e| LoadError::Read { file: files.model.display().to_string(), reason: e.to_string() })?;
+            match crate::trim::trim_last_layer(&original, layers, DIMENSION) {
+                Ok(bytes) => Some(bytes),
+                Err(reason) => {
+                    tracing::warn!("running the model untrimmed: {reason}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let open = |threads: usize| -> Result<Session, LoadError> {
-            Session::builder(&env)
+            let builder = Session::builder()
                 .map_err(rt)?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(rt)?
@@ -113,9 +130,12 @@ impl OnnxBackend {
                 .with_inter_threads(1)
                 .map_err(rt)?
                 .with_intra_op_spinning(spin && threads > 1)
-                .map_err(rt)?
-                .commit_from_file(&files.model)
-                .map_err(|e| LoadError::Read { file: files.model.display().to_string(), reason: e.to_string() })
+                .map_err(rt)?;
+            match &trimmed {
+                Some(bytes) => builder.commit_from_memory(bytes),
+                None => builder.commit_from_file(&files.model),
+            }
+            .map_err(|e| LoadError::Read { file: files.model.display().to_string(), reason: e.to_string() })
         };
         // With fast lanes, the main copy of the model is created on a low-priority thread: the runtime's worker threads take
         // their priority from the thread that creates them, so everything the main lane runs yields the CPU to a fast lane.
@@ -145,8 +165,11 @@ impl OnnxBackend {
         for _ in 0..fast_lanes {
             sessions.push(Mutex::new(open(1)?));
         }
+        // the rewritten file is only needed while the copies of the model are being created
+        let is_trimmed = trimmed.is_some();
+        drop(trimmed);
         let spec = ModelSpec { id: MODEL_ID.to_string(), dimension: DIMENSION, max_tokens };
-        let inner = Arc::new(Inner { _env: env, spec, sessions, tok_truncating, tok_plain, pad_id, max_batch_tokens: max_batch_tokens.max(64), failed: AtomicBool::new(false) });
+        let inner = Arc::new(Inner { spec, sessions, tok_truncating, tok_plain, pad_id, max_batch_tokens: max_batch_tokens.max(64), trimmed: is_trimmed, failed: AtomicBool::new(false) });
         let mut backend = Self { inner: inner.clone(), lanes: Vec::new() };
         backend.self_test()?;
         let count = inner.sessions.len();
@@ -186,6 +209,12 @@ impl OnnxBackend {
             }
         }
         Ok(())
+    }
+
+    /// True when the last layer computes the first token only. Vectors then differ slightly from the untrimmed model's,
+    /// so results kept from one must not answer for the other.
+    pub fn is_trimmed(&self) -> bool {
+        self.inner.trimmed
     }
 
     /// True once inference has panicked or the runtime became unusable.
@@ -267,13 +296,14 @@ impl Inner {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| EmbedError::Backend(format!("model output: {e}")))?;
             let dims: Vec<i64> = shape.iter().copied().collect();
-            if dims.len() != 3 || dims[0] != b as i64 || dims[1] != len as i64 || dims[2] != DIMENSION as i64 {
-                return Err(EmbedError::Backend(format!("model output has shape {dims:?}, expected [{b}, {len}, {DIMENSION}]")));
+            let returned = if self.trimmed { 1 } else { len };
+            if dims.len() != 3 || dims[0] != b as i64 || dims[1] != returned as i64 || dims[2] != DIMENSION as i64 {
+                return Err(EmbedError::Backend(format!("model output has shape {dims:?}, expected [{b}, {returned}, {DIMENSION}]")));
             }
             // the first token (CLS) of each sequence
             let mut vectors = Vec::with_capacity(b);
             for i in 0..b {
-                let start = i * len * DIMENSION;
+                let start = i * returned * DIMENSION;
                 let v = data.get(start..start + DIMENSION).ok_or_else(|| EmbedError::Backend("model output is shorter than its shape says".into()))?.to_vec();
                 if v.iter().any(|x| !x.is_finite()) {
                     return Err(EmbedError::Backend("model produced a non-finite value".into()));
@@ -341,6 +371,7 @@ impl Backend for OnnxBackend {
             1 => ", with a fast lane for short texts".to_string(),
             n => format!(", with {n} fast lanes for short texts"),
         };
-        format!("{} int8 on ONNX Runtime, {} dimensions, CLS pooling{lane}", MODEL_ID, DIMENSION)
+        let trim = if self.inner.trimmed { ", last layer trimmed to the first token" } else { "" };
+        format!("{} int8 on ONNX Runtime, {} dimensions, CLS pooling{trim}{lane}", MODEL_ID, DIMENSION)
     }
 }

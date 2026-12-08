@@ -16,7 +16,7 @@ name = "omni_embeddings"
 path = "src/lib.rs"
 
 [dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls"] }
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls"] }
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 tokio = { version = "1.38", features = ["full"] }
 axum = { version = "0.7", features = ["macros"] }

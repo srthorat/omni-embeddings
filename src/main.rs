@@ -34,12 +34,17 @@ struct Args {
     /// several threads a text takes about half as long again.
     #[arg(long, env = "OMNI_NO_SPIN")]
     no_spin: bool,
+    /// Compute every token in the model's last layer, as the model file is written. By default only the first token is
+    /// computed there, because the vector is taken from that token alone: a few percent faster, and the vector differs
+    /// very slightly (cosine about 0.9995). Use the same setting for indexing and for querying.
+    #[arg(long, env = "OMNI_FULL_LAST_LAYER")]
+    full_last_layer: bool,
     /// Most padded tokens run through the model at once.
     #[arg(long, env = "MAX_BATCH_TOKENS", default_value_t = 8192)]
     max_batch_tokens: usize,
     #[arg(long, env = "MAX_BATCH_SIZE", default_value_t = 64)]
     max_batch_size: usize,
-    /// Run texts that wait together as one padded batch. Off by default: texts run one at a time, shortest first, so a
+    /// Run texts that wait together as one padded batch. Off by default: texts run one at a time, questions (in arrival order) ahead of documents (shortest first), so a
     /// question is not kept behind a long document and a vector never depends on its batch.
     #[arg(long, env = "OMNI_BATCH")]
     batch: bool,
@@ -224,7 +229,10 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let (bt, fl) = (args.max_batch_tokens, if args.batch { 0 } else { args.fast_lanes.max(usize::from(args.fast_lane)) });
     // loading also runs a self-test embedding: a model that loads but gives bad vectors stops the server here
     let spin = !args.no_spin;
-    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, fl, spin)).await??;
+    let trim = !args.full_last_layer;
+    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, fl, spin, trim)).await??;
+    // results kept in the cache file belong to one way of running the model
+    let fingerprint = if backend.is_trimmed() { format!("{}+first-token-last-layer", omni_embeddings::download::MODEL.sha256) } else { omni_embeddings::download::MODEL.sha256.to_string() };
     let backend: Arc<dyn Backend> = Arc::new(backend);
     tracing::info!("serving {} — {}", backend.spec().id, backend.describe());
 
@@ -249,7 +257,7 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
         },
     ));
     if let Some(path) = args.cache_file.clone() {
-        let loaded = engine.batcher.cache.restore(path.clone(), omni_embeddings::download::MODEL.sha256, engine.spec().dimension).await;
+        let loaded = engine.batcher.cache.restore(path.clone(), &fingerprint, engine.spec().dimension).await;
         tracing::info!("cache file {}: {loaded} results loaded", path.display());
     }
     if let Some(path) = args.warm_file.clone() {

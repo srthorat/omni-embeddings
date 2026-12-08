@@ -56,7 +56,7 @@ pub struct BatchConfig {
     pub max_batch_size: usize,
     /// Batch mode only: extra time to wait for more texts before starting a batch. 0 starts as soon as the model is free.
     pub max_wait: Duration,
-    /// false (the default): texts run shortest first, a question ahead of a document. true: whatever is waiting runs as
+    /// false (the default): questions run in arrival order, ahead of documents, which run shortest first. true: whatever is waiting runs as
     /// one padded batch.
     pub batch: bool,
     /// A text that has waited this long goes next whatever its length.
@@ -159,26 +159,39 @@ async fn run_group(backend: &Arc<dyn Backend>, cache: &VectorCache, inflight: &I
     unanswered.0 = None;
 }
 
-/// Take the text that should run next out of `pending`, and with it up to `limit - 1` more of the same kind (short with
-/// short, long with long), shortest first. The oldest text goes first once it has waited `max_starve`.
+/// The text to start next, by its place in `pending`: the question that has waited longest, or, when no question is
+/// waiting, the shortest document. Questions go in arrival order because they are all about the same size: letting the
+/// shorter ones overtake gains little and, under steady load, keeps the longer ones waiting many times longer than the rest.
+/// Documents go shortest first, which gets the most texts answered soonest; `max_starve` bounds how long one can be overtaken.
+fn next_index(pending: &[Task], cfg: &BatchConfig, questions_only: bool) -> Option<usize> {
+    let question = pending.iter().enumerate().filter(|(_, t)| t.tokens.ids.len() <= cfg.short_tokens).min_by_key(|(_, t)| t.queued).map(|(i, _)| i);
+    if question.is_some() || questions_only {
+        return question;
+    }
+    pending.iter().enumerate().min_by_key(|(_, t)| t.tokens.ids.len()).map(|(i, _)| i)
+}
+
+/// Take the next texts to run from `pending` (which must not be empty). A text that has waited `max_starve` goes first
+/// whatever it is. Otherwise questions (texts of at most `short_tokens` tokens) go before documents, see [`next_index`].
+/// Up to `group_short` questions, or `group_long` documents, that are waiting together go as one group; a question is
+/// never grouped with a document.
 fn take_group(pending: &mut Vec<Task>, cfg: &BatchConfig) -> Vec<Task> {
     let now = Instant::now();
     let oldest = pending.iter().enumerate().min_by_key(|(_, t)| t.queued).map(|(i, t)| (i, now.duration_since(t.queued)));
     let next = match oldest {
         Some((i, waited)) if waited >= cfg.max_starve => i,
-        _ => pending.iter().enumerate().min_by_key(|(_, t)| t.tokens.ids.len()).map(|(i, _)| i).unwrap_or(0),
+        _ => next_index(pending, cfg, false).unwrap_or(0),
     };
     let first = pending.swap_remove(next);
     let short = first.tokens.ids.len() <= cfg.short_tokens;
     let limit = if short { cfg.group_short.max(1) } else { cfg.group_long.max(1) };
     let mut group = vec![first];
     while group.len() < limit {
-        let more = pending
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| (t.tokens.ids.len() <= cfg.short_tokens) == short)
-            .min_by_key(|(_, t)| t.tokens.ids.len())
-            .map(|(i, _)| i);
+        let more = if short {
+            next_index(pending, cfg, true)
+        } else {
+            pending.iter().enumerate().filter(|(_, t)| t.tokens.ids.len() > cfg.short_tokens).min_by_key(|(_, t)| t.tokens.ids.len()).map(|(i, _)| i)
+        };
         match more {
             Some(i) => group.push(pending.swap_remove(i)),
             None => break,
@@ -270,9 +283,9 @@ impl Batcher {
                         let take = pending.len().min(cfg.max_batch_size.max(1));
                         pending.drain(..take).collect()
                     } else {
-                        // Shortest first, so a question is not kept waiting behind a document. With several threads, texts
-                        // of the same kind that are waiting together go as one batch, which uses the threads better; a
-                        // question is never batched with a document.
+                        // Questions before documents, so a question is not kept waiting behind a document. With several
+                        // threads, texts of the same kind that are waiting together go as one batch, which uses the
+                        // threads better; a question is never batched with a document.
                         take_group(&mut pending, &cfg)
                     };
                     let (b, c, f, freed, main_busy) = (b.clone(), c.clone(), f.clone(), freed.clone(), main_busy.clone());
@@ -289,12 +302,7 @@ impl Batcher {
                     started = true;
                 }
                 // the fast lanes: while the main lane is busy, short texts run beside it (and beside each other)
-                loop {
-                    let shortest = pending.iter().enumerate().min_by_key(|(_, t)| t.tokens.ids.len()).map(|(i, t)| (i, t.tokens.ids.len()));
-                    let Some((i, len)) = shortest else { break };
-                    if len > cfg.short_tokens {
-                        break;
-                    }
+                while let Some(i) = next_index(&pending, &cfg, true) {
                     let Some(lane) = fast.lock().unwrap_or_else(|p| p.into_inner()).pop() else { break };
                     let task = pending.swap_remove(i);
                     let (b, c, f, freed, fast) = (b.clone(), c.clone(), f.clone(), freed.clone(), fast.clone());
