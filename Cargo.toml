@@ -29,6 +29,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 moka = { version = "0.12", features = ["future"] }
 sha2 = "0.10"
+base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 anyhow = "1.0"
 thiserror = "1.0"

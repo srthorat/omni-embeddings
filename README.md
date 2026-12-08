@@ -89,11 +89,10 @@ Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hi
 | `--max-starve-ms` / `OMNI_MAX_STARVE_MS` | 10000 | without `--batch`: a text that has waited this long goes next whatever its length |
 | `--max-wait-ms` / `OMNI_MAX_WAIT_MS` | 0 | with `--batch`: extra wait for more texts before a batch starts |
 | `--fast-lane` / `OMNI_FAST_LANE` | off | load a second copy of the model for short texts, so a question runs beside a long document instead of waiting for it. About 0.6 GB more memory. Not used with `--batch` |
-| `--fast-lane-bytes` / `OMNI_FAST_LANE_BYTES` | 400 | texts up to this many bytes count as questions: they may use a fast lane and are grouped with each other |
+| `--short-tokens` / `OMNI_SHORT_TOKENS` | 64 | texts up to this many tokens count as questions: they may use a fast lane and are grouped with each other |
 | `--group-questions` / `OMNI_GROUP_QUESTIONS` | 32 with several threads, 1 with one | most waiting questions to run as one batch. With several threads a batch uses them better. 1 keeps every vector independent of what it was queued with |
 | `--group-documents` / `OMNI_GROUP_DOCUMENTS` | 8 with several threads and a fast lane, else 1 | most waiting documents to run as one batch. At 1, a question never waits for more than one document |
-| `--queue-depth` / `OMNI_QUEUE_DEPTH` | 1024 | texts allowed to wait; more are refused with 503 |
-| `--workers` / `OMNI_WORKERS` | 1 | batches computed at once |
+| `--queue-depth` / `OMNI_QUEUE_DEPTH` | 1024 | texts allowed to wait for the model (up to twice this during a burst); more are refused with 503 + `Retry-After` |
 | `--request-timeout-secs` | 120 | slower requests get 504 |
 | `--shutdown-grace-secs` | 20 | time running requests get to finish on shutdown |
 | `--cache-size` / `OMNI_CACHE_SIZE` | 100000 | cached results (about 4 KB each) |
@@ -105,7 +104,7 @@ Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hi
 
 ## API
 
-- `POST /v1/embeddings` — OpenAI shape. `dimensions`, if given, must be 1024 (bge-m3 is not Matryoshka-trained). Extra: `truncate`.
+- `POST /v1/embeddings` — OpenAI shape. `dimensions`, if given, must be 1024 (bge-m3 is not Matryoshka-trained). `encoding_format` is `float` (default) or `base64` (the vector's little-endian f32 bytes, about a third of the size and the fastest to produce and parse). Extra: `truncate`.
 - `POST /embed` — TEI shape: `inputs`, `normalize` (default true), `truncate`.
 - `GET /models`, `GET /v1/models` — the model served.
 - `GET /health` — 200 `ready`, or 503 with the reason.

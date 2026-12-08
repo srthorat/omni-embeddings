@@ -11,8 +11,6 @@ pub struct EngineConfig {
     pub max_chars_per_input: usize,
     pub max_batch_size: usize,
     pub max_wait: Duration,
-    /// Batches the model may run at the same time.
-    pub workers: usize,
     pub queue_depth: usize,
     /// Run texts that wait together as one padded batch instead of one at a time.
     pub batch: bool,
@@ -20,8 +18,8 @@ pub struct EngineConfig {
     pub max_starve: Duration,
     /// Cache: ignore case, spacing and end punctuation when matching.
     pub cache_loose: bool,
-    /// Texts of at most this many bytes count as short (questions).
-    pub fast_lane_bytes: usize,
+    /// Texts of at most this many tokens count as short (questions).
+    pub short_tokens: usize,
     /// Most short texts run together as one batch. 1: each alone (a vector then never depends on a batch).
     pub group_short: usize,
     /// Most long texts run together as one batch. 1: each alone.
@@ -38,12 +36,11 @@ impl Default for EngineConfig {
             max_chars_per_input: 200_000,
             max_batch_size: 64,
             max_wait: Duration::ZERO,
-            workers: 1,
             queue_depth: 1024,
             batch: false,
             max_starve: Duration::from_secs(10),
             cache_loose: false,
-            fast_lane_bytes: 400,
+            short_tokens: 64,
             group_short: 1,
             group_long: 1,
             request_timeout: Duration::from_secs(120),
@@ -70,11 +67,10 @@ impl Engine {
         let batch = BatchConfig {
             max_batch_size: cfg.max_batch_size,
             max_wait: cfg.max_wait,
-            concurrency: cfg.workers,
             batch: cfg.batch,
             max_starve: cfg.max_starve,
             cache_loose: cfg.cache_loose,
-            fast_lane_bytes: cfg.fast_lane_bytes,
+            short_tokens: cfg.short_tokens,
             group_short: cfg.group_short,
             group_long: cfg.group_long,
             queue_depth: cfg.queue_depth,
@@ -107,7 +103,8 @@ impl Engine {
             if t.trim().is_empty() {
                 return Err(EmbedError::BadRequest(format!("input {i} is empty")));
             }
-            if t.chars().count() > self.cfg.max_chars_per_input {
+            // a text has at least as many bytes as characters, so the cheap check rules out nearly every text
+            if t.len() > self.cfg.max_chars_per_input && t.chars().count() > self.cfg.max_chars_per_input {
                 return Err(EmbedError::TooLong(format!("input {i} is longer than {} characters", self.cfg.max_chars_per_input)));
             }
         }

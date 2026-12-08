@@ -1,4 +1,4 @@
-use crate::backend::{Backend, Embedded};
+use crate::backend::{Backend, Embedded, Tokens};
 use crate::download::ModelFiles;
 use crate::error::EmbedError;
 use crate::model::{clean, ModelSpec, DIMENSION, MODEL_ID};
@@ -9,7 +9,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokenizers::{Tokenizer, TruncationParams};
-use tokio::sync::Semaphore;
 
 /// Why the server could not start with this model.
 #[derive(Debug, thiserror::Error)]
@@ -40,22 +39,19 @@ struct Inner {
     failed: AtomicBool,
 }
 
-/// bge-m3 (int8) running on ONNX Runtime inside this process. Texts are sorted by length and run in padded groups, so a short text
-/// is not padded to a long one. Pooling is the first token (CLS), as the model requires.
 /// One request to a lane's thread.
 struct Job {
-    texts: Vec<String>,
-    truncate: bool,
-    reply: tokio::sync::oneshot::Sender<Result<Vec<Result<Embedded, EmbedError>>, EmbedError>>,
+    inputs: Vec<Tokens>,
+    reply: tokio::sync::oneshot::Sender<Result<Vec<Embedded>, EmbedError>>,
 }
 
+/// bge-m3 (int8) running on ONNX Runtime inside this process. Texts in one call are sorted by length and run in padded groups,
+/// so a short text is not padded to a long one. Pooling is the first token (CLS), as the model requires.
 pub struct OnnxBackend {
     inner: Arc<Inner>,
     /// One thread per lane does that lane's inference. With a fast lane, the main lane's thread runs at a lower priority,
     /// so on a single core a question gets most of the CPU while a document is being embedded.
     lanes: Vec<std::sync::mpsc::Sender<Job>>,
-    /// One batch at a time by default: a batch already uses every core.
-    gate: Arc<Semaphore>,
 }
 
 fn read_json(path: &std::path::Path) -> Result<serde_json::Value, LoadError> {
@@ -84,7 +80,7 @@ impl OnnxBackend {
     /// `spin` keeps the runtime's worker threads awake between the small steps of one inference instead of putting them to
     /// sleep each time. With several threads that is much faster (18 ms against 28 ms for a short question on 4 cores);
     /// it uses more CPU while a text is being embedded and none when the server is idle.
-    pub fn load(files: &ModelFiles, threads: usize, max_batch_tokens: usize, workers: usize, fast_lanes: usize, spin: bool) -> Result<Self, LoadError> {
+    pub fn load(files: &ModelFiles, threads: usize, max_batch_tokens: usize, fast_lanes: usize, spin: bool) -> Result<Self, LoadError> {
         let cfg = read_json(&files.config)?;
         if cfg["model_type"].as_str() != Some("xlm-roberta") || cfg["hidden_size"].as_u64() != Some(DIMENSION as u64) {
             return Err(LoadError::Model(format!("config.json is not bge-m3 (model_type {:?}, hidden_size {:?})", cfg["model_type"], cfg["hidden_size"])));
@@ -151,7 +147,7 @@ impl OnnxBackend {
         }
         let spec = ModelSpec { id: MODEL_ID.to_string(), dimension: DIMENSION, max_tokens };
         let inner = Arc::new(Inner { _env: env, spec, sessions, tok_truncating, tok_plain, pad_id, max_batch_tokens: max_batch_tokens.max(64), failed: AtomicBool::new(false) });
-        let mut backend = Self { inner: inner.clone(), lanes: Vec::new(), gate: Arc::new(Semaphore::new(workers.max(1))) };
+        let mut backend = Self { inner: inner.clone(), lanes: Vec::new() };
         backend.self_test()?;
         let count = inner.sessions.len();
         for lane in 0..count {
@@ -165,7 +161,7 @@ impl OnnxBackend {
                     }
                     while let Ok(job) = rx.recv() {
                         // a panic anywhere in the run becomes an error for this request and marks the backend failed
-                        let result = catch_unwind(AssertUnwindSafe(|| inner.run(lane, &job.texts, job.truncate))).unwrap_or_else(|_| {
+                        let result = catch_unwind(AssertUnwindSafe(|| inner.run(lane, &job.inputs))).unwrap_or_else(|_| {
                             inner.failed.store(true, Ordering::SeqCst);
                             Err(EmbedError::Backend("inference crashed; the server is restarting".into()))
                         });
@@ -181,9 +177,9 @@ impl OnnxBackend {
     /// Embed a fixed text and check the answer is a usable vector: right size, finite, not all zero.
     fn self_test(&self) -> Result<(), LoadError> {
         for lane in 0..self.inner.sessions.len() {
-            let out = self.inner.run(lane, &["self test".to_string()], true).map_err(|e| LoadError::SelfTest(e.to_string()))?;
-            let first = out.first().ok_or_else(|| LoadError::SelfTest("no vector returned".into()))?;
-            let v = &first.as_ref().map_err(|e| LoadError::SelfTest(e.to_string()))?.vector;
+            let input = self.inner.tokenize("self test", true).map_err(|e| LoadError::SelfTest(e.to_string()))?;
+            let out = self.inner.run(lane, &[input]).map_err(|e| LoadError::SelfTest(e.to_string()))?;
+            let v = &out.first().ok_or_else(|| LoadError::SelfTest("no vector returned".into()))?.vector;
             let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
             if v.len() != DIMENSION || !norm.is_finite() || norm < 1e-3 {
                 return Err(LoadError::SelfTest(format!("got {} values with norm {norm}", v.len())));
@@ -199,52 +195,47 @@ impl OnnxBackend {
 }
 
 impl Inner {
-    fn run(&self, lane: usize, texts: &[String], truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
-        let started = std::time::Instant::now();
-        let cleaned: Vec<&str> = texts.iter().map(|t| clean(t)).collect();
+    fn tokenize(&self, text: &str, truncate: bool) -> Result<Tokens, EmbedError> {
         let tok = if truncate { &self.tok_truncating } else { &self.tok_plain };
-        let encs = tok.encode_batch(cleaned, true).map_err(|e| EmbedError::Backend(format!("tokenizer: {e}")))?;
-        let tokenized = started.elapsed();
-        let ids: Vec<&[u32]> = encs.iter().map(|e| e.get_ids()).collect();
-        let mut out: Vec<Option<Result<Embedded, EmbedError>>> = (0..ids.len()).map(|_| None).collect();
-        // A text that is too long is refused on its own: the batch may hold other callers' texts, which must still be embedded.
-        if !truncate {
-            for (i, v) in ids.iter().enumerate() {
-                if v.len() > self.spec.max_tokens {
-                    out[i] = Some(Err(EmbedError::TooLong(format!(
-                        "the text is {} tokens; {} accepts at most {} (send truncate=true to cut it)",
-                        v.len(),
-                        self.spec.id,
-                        self.spec.max_tokens
-                    ))));
-                }
-            }
+        let enc = tok.encode(clean(text), true).map_err(|e| EmbedError::Backend(format!("tokenizer: {e}")))?;
+        let ids = enc.get_ids().to_vec();
+        if !truncate && ids.len() > self.spec.max_tokens {
+            return Err(EmbedError::TooLong(format!(
+                "the text is {} tokens; {} accepts at most {} (send truncate=true to cut it)",
+                ids.len(),
+                self.spec.id,
+                self.spec.max_tokens
+            )));
         }
+        Ok(Tokens { ids, truncated: !enc.get_overflowing().is_empty() })
+    }
 
+    fn run(&self, lane: usize, inputs: &[Tokens]) -> Result<Vec<Embedded>, EmbedError> {
+        let started = std::time::Instant::now();
         // longest first, so each group is padded only to its own longest text
-        let mut order: Vec<usize> = (0..ids.len()).filter(|&i| out[i].is_none()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(ids[i].len()));
+        let mut order: Vec<usize> = (0..inputs.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(inputs[i].ids.len()));
+        let mut out: Vec<Option<Embedded>> = (0..inputs.len()).map(|_| None).collect();
         let mut start = 0;
         while start < order.len() {
-            let longest = ids[order[start]].len().max(1);
+            let longest = inputs[order[start]].ids.len().max(1);
             let mut end = start + 1;
             while end < order.len() && (end - start + 1) * longest <= self.max_batch_tokens {
                 end += 1;
             }
             let group = &order[start..end];
-            let seqs: Vec<&[u32]> = group.iter().map(|&i| ids[i]).collect();
+            let seqs: Vec<&[u32]> = group.iter().map(|&i| inputs[i].ids.as_slice()).collect();
             let vectors = self.forward(lane, &seqs, longest)?;
             for (&i, v) in group.iter().zip(vectors) {
-                out[i] = Some(Ok(Embedded { vector: v, tokens: ids[i].len(), truncated: !encs[i].get_overflowing().is_empty() }));
+                out[i] = Some(Embedded { vector: v, tokens: inputs[i].ids.len(), truncated: inputs[i].truncated });
             }
             start = end;
         }
         tracing::debug!(
             lane,
-            texts = texts.len(),
-            tokens = ids.iter().map(|v| v.len()).sum::<usize>(),
-            tokenize_ms = tokenized.as_secs_f64() * 1000.0,
-            model_ms = (started.elapsed() - tokenized).as_secs_f64() * 1000.0,
+            texts = inputs.len(),
+            tokens = inputs.iter().map(|t| t.ids.len()).sum::<usize>(),
+            model_ms = started.elapsed().as_secs_f64() * 1000.0,
             "embedded"
         );
         out.into_iter().map(|o| o.ok_or_else(|| EmbedError::Backend("internal error: a text was not embedded".into()))).collect()
@@ -309,31 +300,30 @@ impl Backend for OnnxBackend {
         &self.inner.spec
     }
 
-    async fn embed(&self, texts: Vec<String>, truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
-        self.embed_in_lane(0, texts, truncate).await
+    fn tokenize(&self, text: &str, truncate: bool) -> Result<Tokens, EmbedError> {
+        self.inner.tokenize(text, truncate)
+    }
+
+    async fn embed(&self, inputs: Vec<Tokens>) -> Result<Vec<Embedded>, EmbedError> {
+        self.embed_in_lane(0, inputs).await
     }
 
     fn lanes(&self) -> usize {
         self.inner.sessions.len()
     }
 
-    async fn embed_in_lane(&self, lane: usize, texts: Vec<String>, truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
+    async fn embed_in_lane(&self, lane: usize, inputs: Vec<Tokens>) -> Result<Vec<Embedded>, EmbedError> {
         if self.has_failed() {
             return Err(EmbedError::Unavailable("the model failed and the server is restarting".into()));
         }
-        // the main lane takes `workers` batches at a time; the fast lane has its own copy of the model and does not queue behind it
-        let _permit = if lane == 0 {
-            Some(self.gate.clone().acquire_owned().await.map_err(|_| EmbedError::Unavailable("server is shutting down".into()))?)
-        } else {
-            None
-        };
+        // each lane has its own thread and its own copy of the model, and runs one job at a time
         let sender = self.lanes.get(lane).or_else(|| self.lanes.first()).ok_or_else(|| EmbedError::Unavailable("the model is not loaded".into()))?;
         let (reply, answer) = tokio::sync::oneshot::channel();
         let stopped = || {
             self.inner.failed.store(true, Ordering::SeqCst);
             EmbedError::Backend("the inference thread has stopped".into())
         };
-        sender.send(Job { texts, truncate, reply }).map_err(|_| stopped())?;
+        sender.send(Job { inputs, reply }).map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
     }
 

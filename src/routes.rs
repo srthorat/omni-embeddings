@@ -1,5 +1,6 @@
 use crate::engine::Engine;
 use crate::error::EmbedError;
+use base64::Engine as _;
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{header, StatusCode},
@@ -63,7 +64,7 @@ async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Respon
 async fn health(State(state): State<AppState>) -> Response {
     let spec = state.engine.spec();
     let ready = state.engine.ready().await;
-    state.engine.batcher.cache.sync().await;
+    // no cache sync here: a probe must not run cache maintenance, so these counts can lag a little
     let (hits, misses, entries) = state.engine.batcher.cache.stats();
     let total = hits + misses;
     let body = serde_json::json!({
@@ -73,7 +74,9 @@ async fn health(State(state): State<AppState>) -> Response {
         "model_id": spec.id,
         "dimension": spec.dimension,
         "max_tokens": spec.max_tokens,
-        "cache": {"entries": entries, "hits": hits, "misses": misses, "hit_rate": if total > 0 { hits as f64 / total as f64 } else { 0.0 }},
+        "cache": {"entries": entries, "hits": hits, "misses": misses, "hit_rate": if total > 0 { hits as f64 / total as f64 } else { 0.0 },
+            // results that could not be written to the cache file (the disk stalled or a write failed); 0 when all is well
+            "not_saved_to_file": state.engine.batcher.cache.dropped()},
     });
     let code = if ready.is_ok() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     (code, Json(body)).into_response()
@@ -123,16 +126,68 @@ struct OpenAIRequest {
     /// Extension: cut a text that is too long instead of refusing it (default: refuse).
     #[serde(default)]
     truncate: bool,
+    /// "float" (default) or "base64". Kept as text so a wrong value gets our own 400 message.
+    encoding_format: Option<String>,
+}
+
+/// One vector, in the form the client asked for.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Embedding {
+    Float(Vec<f32>),
+    /// The vector's little-endian f32 bytes in base64, as the OpenAI API returns them.
+    Base64(String),
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Float,
+    Base64,
+}
+
+impl Encoding {
+    fn parse(format: Option<&str>) -> Result<Self, EmbedError> {
+        match format {
+            None | Some("float") => Ok(Encoding::Float),
+            Some("base64") => Ok(Encoding::Base64),
+            Some(other) => Err(EmbedError::BadRequest(format!("encoding_format must be \"float\" or \"base64\", got {other:?}"))),
+        }
+    }
+
+    fn encode(self, vector: Vec<f32>) -> Embedding {
+        match self {
+            Encoding::Float => Embedding::Float(vector),
+            Encoding::Base64 => {
+                let bytes: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+                Embedding::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct OpenAIItem {
     object: &'static str,
     index: usize,
-    embedding: Vec<f32>,
+    embedding: Embedding,
 }
 
-async fn openai_embeddings(State(state): State<AppState>, Json(req): Json<OpenAIRequest>) -> Result<Json<serde_json::Value>, EmbedError> {
+#[derive(Serialize)]
+struct OpenAIUsage {
+    prompt_tokens: usize,
+    total_tokens: usize,
+}
+
+// Typed, not `json!`: that would turn every f32 into an f64 `Value`, printed with about twice the digits.
+#[derive(Serialize)]
+struct OpenAIResponse {
+    object: &'static str,
+    data: Vec<OpenAIItem>,
+    model: String,
+    usage: OpenAIUsage,
+}
+
+async fn openai_embeddings(State(state): State<AppState>, Json(req): Json<OpenAIRequest>) -> Result<Json<OpenAIResponse>, EmbedError> {
     let served = state.engine.spec().id.clone();
     if let Some(m) = &req.model {
         if m != &served {
@@ -140,12 +195,10 @@ async fn openai_embeddings(State(state): State<AppState>, Json(req): Json<OpenAI
         }
     }
     check_input_type(req.input_type.as_deref())?;
+    let encoding = Encoding::parse(req.encoding_format.as_deref())?;
     let out = state.engine.embed(strings(req.input)?, req.dimensions, true, req.truncate).await?;
-    let data: Vec<OpenAIItem> = out.vectors.into_iter().enumerate().map(|(index, embedding)| OpenAIItem { object: "embedding", index, embedding }).collect();
-    Ok(Json(serde_json::json!({
-        "object": "list", "data": data, "model": served,
-        "usage": {"prompt_tokens": out.tokens, "total_tokens": out.tokens},
-    })))
+    let data = out.vectors.into_iter().enumerate().map(|(index, v)| OpenAIItem { object: "embedding", index, embedding: encoding.encode(v) }).collect();
+    Ok(Json(OpenAIResponse { object: "list", data, model: served, usage: OpenAIUsage { prompt_tokens: out.tokens, total_tokens: out.tokens } }))
 }
 
 #[derive(Deserialize)]

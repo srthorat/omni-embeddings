@@ -57,9 +57,9 @@ struct Args {
     /// that arrive together then run side by side instead of one after another.
     #[arg(long, env = "OMNI_FAST_LANES", default_value_t = 0)]
     fast_lanes: usize,
-    /// Texts of at most this many bytes count as short (questions): they may use a fast lane and are grouped together.
-    #[arg(long, env = "OMNI_FAST_LANE_BYTES", default_value_t = 400)]
-    fast_lane_bytes: usize,
+    /// Texts of at most this many tokens count as short (questions): they may use a fast lane and are grouped together.
+    #[arg(long, env = "OMNI_SHORT_TOKENS", default_value_t = 64)]
+    short_tokens: usize,
     /// Most questions (short texts) that are waiting together to run as one batch. Default: 32 with several threads,
     /// 1 with one thread (batching gains nothing there). 1 keeps every vector independent of what it was queued with.
     #[arg(long, env = "OMNI_GROUP_QUESTIONS")]
@@ -71,12 +71,15 @@ struct Args {
     /// Cache: treat texts that differ only in case, spacing or end punctuation as the same text (an approximation).
     #[arg(long, env = "OMNI_CACHE_LOOSE_MATCH")]
     cache_loose_match: bool,
+    /// No longer used (the main lane runs one group at a time; see --fast-lanes). Accepted so existing deployments still start.
+    #[arg(long, env = "OMNI_WORKERS", hide = true)]
+    workers: Option<usize>,
+    /// Replaced by --short-tokens. Accepted so existing deployments still start.
+    #[arg(long, env = "OMNI_FAST_LANE_BYTES", hide = true)]
+    fast_lane_bytes: Option<usize>,
     /// Texts allowed to wait for a batch before new ones are refused with 503.
     #[arg(long, env = "OMNI_QUEUE_DEPTH", default_value_t = 1024)]
     queue_depth: usize,
-    /// Batches computed at the same time (a batch already uses every core, so 1 is usually right).
-    #[arg(long, env = "OMNI_WORKERS", default_value_t = 1)]
-    workers: usize,
     #[arg(long, env = "OMNI_CACHE_SIZE", default_value_t = 100_000)]
     cache_size: u64,
     /// Seconds an unused cached result is kept. 0: until the cache is full.
@@ -101,6 +104,9 @@ struct Args {
     shutdown_grace_secs: u64,
 }
 
+/// On shutdown, how long writing the queued cache entries to the file may take.
+const CACHE_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Why the server stopped.
 #[derive(Clone)]
 enum Stop {
@@ -110,31 +116,68 @@ enum Stop {
     Failed(String),
 }
 
-async fn wait_for_signal() {
-    #[cfg(unix)]
-    {
+/// The signals that ask the server to stop. The listeners are made once and kept: a signal that arrives while no
+/// listener exists is never seen.
+#[cfg(unix)]
+struct Signals {
+    term: Option<tokio::signal::unix::Signal>,
+    int: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn new() -> Self {
         use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
-                }
-            }
+        let listen = |kind, name: &str| match signal(kind) {
+            Ok(s) => Some(s),
             Err(e) => {
-                tracing::warn!("cannot listen for SIGTERM ({e}); only Ctrl-C will stop the server cleanly");
-                let _ = tokio::signal::ctrl_c().await;
+                tracing::warn!("cannot listen for {name} ({e}); it will not stop the server cleanly");
+                None
+            }
+        };
+        Self { term: listen(SignalKind::terminate(), "SIGTERM"), int: listen(SignalKind::interrupt(), "SIGINT (Ctrl-C)") }
+    }
+
+    /// Returns when SIGTERM or SIGINT has arrived, including one that arrived while nobody was waiting here.
+    async fn recv(&mut self) {
+        async fn one(s: &mut Option<tokio::signal::unix::Signal>) {
+            // a listener that is missing or has ended never fires
+            let fired = match s {
+                Some(s) => s.recv().await.is_some(),
+                None => false,
+            };
+            if !fired {
+                std::future::pending::<()>().await;
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = one(&mut self.term) => {}
+            _ = one(&mut self.int) => {}
+        }
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+#[cfg(not(unix))]
+struct Signals {
+    ctrl_c: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
+}
+
+#[cfg(not(unix))]
+impl Signals {
+    fn new() -> Self {
+        Self { ctrl_c: Box::pin(tokio::signal::ctrl_c()) }
+    }
+
+    /// Returns when Ctrl-C has been pressed. The one future is kept between calls, so its listener stays registered.
+    async fn recv(&mut self) {
+        if let Err(e) = self.ctrl_c.as_mut().await {
+            tracing::warn!("cannot listen for Ctrl-C ({e}); it will not stop the server cleanly");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn main() -> ExitCode {
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "omni_embeddings=info,tower_http=info".into()))
         .with(tracing_subscriber::fmt::layer())
@@ -145,23 +188,43 @@ async fn main() -> ExitCode {
         tracing::error!("panic at {location}: {info}");
     }));
 
-    match run(Args::parse()).await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!("cannot start the async runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let code = match runtime.block_on(run(Args::parse())) {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("{e:#}");
             ExitCode::from(1)
         }
-    }
+    };
+    // Dropping the runtime would wait without limit for a blocking task that is still running (a write to a stalled disk,
+    // for one). The server has already drained its requests and tried to flush the cache: leave after a short wait.
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    code
 }
 
 async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    if args.workers.is_some() {
+        tracing::warn!("--workers / OMNI_WORKERS is no longer used and is ignored; use --fast-lanes to run short texts beside the main lane");
+    }
+    if args.fast_lane_bytes.is_some() {
+        tracing::warn!("--fast-lane-bytes / OMNI_FAST_LANE_BYTES is no longer used and is ignored; the threshold is now in tokens: --short-tokens (default 64)");
+    }
+    if args.queue_depth < args.max_inputs {
+        tracing::warn!("--queue-depth {} is smaller than --max-inputs {}: using {} so that a full request can be queued", args.queue_depth, args.max_inputs, args.max_inputs);
+    }
     let files = ensure_model_files(&args.model_dir, args.offline).await?;
     let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     tracing::info!("loading the model with {threads} threads");
-    let (bt, w, fl) = (args.max_batch_tokens, args.workers, if args.batch { 0 } else { args.fast_lanes.max(usize::from(args.fast_lane)) });
+    let (bt, fl) = (args.max_batch_tokens, if args.batch { 0 } else { args.fast_lanes.max(usize::from(args.fast_lane)) });
     // loading also runs a self-test embedding: a model that loads but gives bad vectors stops the server here
     let spin = !args.no_spin;
-    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, w, fl, spin)).await??;
+    let backend = tokio::task::spawn_blocking(move || OnnxBackend::load(&files, threads, bt, fl, spin)).await??;
     let backend: Arc<dyn Backend> = Arc::new(backend);
     tracing::info!("serving {} — {}", backend.spec().id, backend.describe());
 
@@ -171,14 +234,14 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
             max_inputs_per_request: args.max_inputs,
             max_batch_size: args.max_batch_size,
             max_wait: Duration::from_millis(args.max_wait_ms),
-            workers: args.workers,
             batch: args.batch,
             max_starve: Duration::from_millis(args.max_starve_ms),
             cache_loose: args.cache_loose_match,
-            fast_lane_bytes: args.fast_lane_bytes,
+            short_tokens: args.short_tokens,
             group_short: args.group_questions.unwrap_or(if threads > 1 { 32 } else { 1 }),
             group_long: args.group_documents.unwrap_or(if threads > 1 && fl > 0 { 8 } else { 1 }),
-            queue_depth: args.queue_depth,
+            // one request may carry `max_inputs` texts, and they are queued in one step: a smaller queue could never take it
+            queue_depth: args.queue_depth.max(args.max_inputs),
             request_timeout: Duration::from_secs(args.request_timeout_secs),
             cache_capacity: args.cache_size,
             cache_ttl_secs: args.cache_ttl_secs,
@@ -221,13 +284,20 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
 
     // Two ways to stop: a signal, or the engine reporting that it can no longer serve.
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel::<Option<Stop>>(None);
+    // The listeners exist from here until the watcher ends, so a signal during a health check is kept for the next wait.
+    let mut signals = Signals::new();
     tokio::spawn({
         let engine = engine.clone();
         async move {
+            let second = Duration::from_secs(1);
+            let mut health = tokio::time::interval_at(tokio::time::Instant::now() + second, second);
+            // after a slow check, wait a full second again instead of catching up with a burst of checks
+            health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let stop = loop {
                 tokio::select! {
-                    _ = wait_for_signal() => break Stop::Signal,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    biased; // a signal wins over a health check that is due at the same moment
+                    _ = signals.recv() => break Stop::Signal,
+                    _ = health.tick() => {
                         if let Err(e) = engine.ready().await {
                             break Stop::Failed(e.to_string());
                         }
@@ -268,6 +338,13 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
         Ok(Ok(Err(e))) => tracing::warn!("server error while stopping: {e}"),
         Ok(Err(e)) => tracing::warn!("server task failed while stopping: {e}"),
         Err(_) => tracing::warn!("grace period over: stopping with requests still running"),
+    }
+    // After the drain, so the results of the last requests are in the file too. Bounded: a stalled disk must not hold up the exit.
+    match tokio::time::timeout(CACHE_CLOSE_TIMEOUT, engine.batcher.cache.close()).await {
+        Ok(true) => tracing::info!("cache file flushed to disk"),
+        Ok(false) if args.cache_file.is_some() => tracing::warn!("the cache file was not flushed: it could not be used at start-up, or a write failed earlier (see above)"),
+        Ok(false) => {}
+        Err(_) => tracing::warn!("the cache file could not be flushed in {} s; the newest results may be missing from it", CACHE_CLOSE_TIMEOUT.as_secs()),
     }
     Ok(match stop {
         Stop::Signal => ExitCode::SUCCESS,

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::model::clean;
 
@@ -29,8 +29,41 @@ pub struct VectorCache {
     hits: Arc<AtomicU64>,
     misses: Arc<AtomicU64>,
     /// Set once `restore` has run: new entries are sent here to be appended to the file.
-    writer: Arc<OnceLock<mpsc::Sender<(String, Entry)>>>,
+    writer: Arc<OnceLock<mpsc::Sender<Msg>>>,
+    /// Entries that could not be queued for the file because the disk had stalled.
+    dropped: Arc<AtomicU64>,
+    /// The file writer gave up after a write error.
+    writer_failed: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// The writer stops after a write error (so the file stays record-aligned). Count what it will now never write: the batch
+/// that failed and everything still queued. Later inserts are counted by `insert`.
+async fn give_up(failed: &std::sync::atomic::AtomicBool, dropped: &AtomicU64, in_batch: u64, rx: &mut mpsc::Receiver<Msg>) {
+    failed.store(true, Ordering::Relaxed);
+    rx.close();
+    let mut lost = in_batch;
+    while let Some(msg) = rx.recv().await {
+        if matches!(msg, Msg::Record(..)) {
+            lost += 1;
+        }
+    }
+    dropped.fetch_add(lost, Ordering::Relaxed);
+}
+
+/// What the file writer is sent.
+enum Msg {
+    Record(String, Entry),
+    /// Write what is queued, sync the file, answer, and stop.
+    Close(oneshot::Sender<()>),
+}
+
+/// Entries that may wait for the file writer. Appending a record takes far less time than computing it, so the queue only
+/// fills when the disk has stalled. Waiting for room would then hold up every request, and a queue without a limit would
+/// grow until memory ran out, so past this many (about 64 MB of bge-m3 vectors) an entry is kept in memory only, and that
+/// is counted and logged.
+const WRITER_QUEUE: usize = 16_384;
+/// Appended records are synced to disk at most this often, and when the cache is closed.
+const SYNC_EVERY: Duration = Duration::from_secs(5);
 
 const MAGIC: &[u8; 8] = b"OMNIVEC1";
 const KEY_LEN: usize = 64; // hex SHA-256
@@ -84,14 +117,16 @@ fn read_file(path: &Path, fingerprint: &str, dim: usize) -> Vec<(String, Entry)>
     out
 }
 
-/// Replace the file with exactly these entries (written beside it first, then renamed, so a crash never leaves half a file).
+/// Replace the file with exactly these entries (written beside it first, synced, then renamed, so a crash or a power cut
+/// never leaves half a file).
 fn rewrite_file(path: &Path, fingerprint: &str, dim: usize, entries: &[(String, Entry)]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
     {
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        let file = std::fs::File::create(&tmp)?;
+        let mut out = std::io::BufWriter::new(&file);
         out.write_all(&header(fingerprint, dim))?;
         for (k, e) in entries {
             if e.vector.len() == dim && k.len() == KEY_LEN {
@@ -99,8 +134,42 @@ fn rewrite_file(path: &Path, fingerprint: &str, dim: usize, entries: &[(String, 
             }
         }
         out.flush()?;
+        drop(out);
+        // without this the rename can reach the disk before the data, and a power cut leaves an empty file
+        file.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        // make the rename itself durable; not every file system can sync a directory, so a failure here is not an error
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+/// Append these entries to the file; with `sync`, also make sure everything appended so far is on the disk.
+fn append_file(path: &Path, dim: usize, batch: &[(String, Entry)], sync: bool) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new().append(true).open(path)?;
+    let mut out = std::io::BufWriter::new(&file);
+    for (k, e) in batch {
+        if e.vector.len() == dim && k.len() == KEY_LEN {
+            write_record(&mut out, k, e)?;
+        }
+    }
+    out.flush()?;
+    drop(out);
+    if sync {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+fn sort(msg: Msg, batch: &mut Vec<(String, Entry)>, closers: &mut Vec<oneshot::Sender<()>>) {
+    match msg {
+        Msg::Record(k, e) => batch.push((k, e)),
+        Msg::Close(ack) => closers.push(ack),
+    }
 }
 
 impl VectorCache {
@@ -118,6 +187,8 @@ impl VectorCache {
             hits: Arc::new(AtomicU64::new(0)),
             misses: Arc::new(AtomicU64::new(0)),
             writer: Arc::new(OnceLock::new()),
+            dropped: Arc::new(AtomicU64::new(0)),
+            writer_failed: Arc::default(),
         }
     }
 
@@ -152,11 +223,47 @@ impl VectorCache {
     }
 
     pub async fn insert(&self, key: String, entry: Entry) {
+        // memory first: when the writer rewrites the file from the cache, an entry it was sent must already be there
+        self.cache.insert(key.clone(), entry.clone()).await;
         if let Some(w) = self.writer.get() {
-            // best effort: if the writer is behind, this entry is simply not kept across a restart
-            let _ = w.try_send((key.clone(), entry.clone()));
+            match w.try_send(Msg::Record(key, entry)) {
+                Ok(()) => {}
+                // see WRITER_QUEUE: the disk has stalled, and a request must not wait for it
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                    // 1, 2, 4, 8, ...: enough to be seen without filling the log
+                    if n.is_power_of_two() {
+                        tracing::warn!("the cache file writer is {WRITER_QUEUE} results behind; {n} results so far are cached in memory only");
+                    }
+                }
+                // After `close` this is expected. After a write error the writer has stopped for good (so the file stays
+                // record-aligned): the entry is in memory only, and it is counted so /health shows that results are no
+                // longer being saved.
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    if self.writer_failed.load(Ordering::Relaxed) {
+                        self.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
         }
-        self.cache.insert(key, entry).await;
+    }
+
+    /// How many entries were not written to the file: the writer was too far behind (see `WRITER_QUEUE`), or it stopped
+    /// after a write error.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Write everything inserted so far to the file, sync it to disk and stop the writer. Entries inserted afterwards are
+    /// kept in memory only. Returns true if the file now holds every result; false without a file, when called again, if
+    /// the writer had stopped after a write error, or if any result was dropped because the disk stalled.
+    pub async fn close(&self) -> bool {
+        let Some(w) = self.writer.get() else { return false };
+        let (ack, done) = oneshot::channel();
+        // an error on either line means the writer had already stopped (closed before, or it gave up after a write error)
+        let written = w.send(Msg::Close(ack)).await.is_ok() && done.await.is_ok();
+        // results that were dropped while the disk stalled are not in the file either
+        written && self.dropped() == 0
     }
 
     /// (hits, misses, entries)
@@ -206,48 +313,92 @@ impl VectorCache {
             self.cache.insert(k, e).await;
         }
 
-        let (tx, mut rx) = mpsc::channel::<(String, Entry)>(4096);
+        let (tx, mut rx) = mpsc::channel::<Msg>(WRITER_QUEUE);
         if self.writer.set(tx).is_err() {
             return loaded; // already restored once
         }
-        let (cache, fp, cap) = (self.cache.clone(), fingerprint.to_string(), self.capacity as usize);
+        let (cache, fp, cap, failed, dropped) = (self.cache.clone(), fingerprint.to_string(), self.capacity as usize, self.writer_failed.clone(), self.dropped.clone());
         tokio::spawn(async move {
-            while let Some(first) = rx.recv().await {
-                let mut batch = vec![first];
-                while let Ok(more) = rx.try_recv() {
-                    batch.push(more);
+            // appended records not yet synced to disk
+            let mut dirty = false;
+            let mut sync_due = tokio::time::interval(SYNC_EVERY);
+            sync_due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                // `None` with the channel still open: the sync is due
+                let (first, gone) = tokio::select! {
+                    msg = rx.recv() => { let gone = msg.is_none(); (msg, gone) }
+                    _ = sync_due.tick(), if dirty => (None, false),
+                };
+                let (mut batch, mut closers) = (vec![], vec![]);
+                if let Some(first) = first {
+                    sort(first, &mut batch, &mut closers);
+                    while let Ok(more) = rx.try_recv() {
+                        sort(more, &mut batch, &mut closers);
+                    }
+                }
+                if !closers.is_empty() {
+                    // refuse new entries, then take the ones that were sent while this was being decided
+                    rx.close();
+                    while let Some(more) = rx.recv().await {
+                        sort(more, &mut batch, &mut closers);
+                    }
+                }
+                // every handle to the cache is gone, or `close` was called: sync what was appended and stop
+                let closing = gone || !closers.is_empty();
+                let sync = closing || batch.is_empty();
+                if batch.is_empty() && !dirty {
+                    if closing {
+                        // nothing new since the last sync: the file is already complete
+                        for ack in closers {
+                            let _ = ack.send(());
+                        }
+                        break;
+                    }
+                    continue;
                 }
                 on_disk += batch.len();
                 // The file only grows by appending. Once it holds twice what the cache may keep, write it afresh from the cache.
                 let compact = on_disk > cap.saturating_mul(2).max(1024);
                 let snapshot: Vec<(String, Entry)> = if compact { cache.iter().map(|(k, v)| (k.as_ref().clone(), v)).collect() } else { vec![] };
                 let (p, fp) = (path.clone(), fp.clone());
+                let in_batch = batch.len() as u64;
                 let written = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
                     if compact {
                         rewrite_file(&p, &fp, dim, &snapshot)?;
                         return Ok(snapshot.len());
                     }
-                    let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(&p)?);
-                    for (k, e) in &batch {
-                        if e.vector.len() == dim && k.len() == KEY_LEN {
-                            write_record(&mut out, k, e)?;
-                        }
-                    }
-                    out.flush()?;
+                    append_file(&p, dim, &batch, sync)?;
                     Ok(0)
                 })
                 .await;
                 match written {
-                    Ok(Ok(n)) if compact => on_disk = n,
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(n)) => {
+                        if compact {
+                            on_disk = n;
+                        }
+                        // a rewrite is always synced
+                        let was_dirty = dirty;
+                        dirty = !(compact || sync);
+                        if dirty && !was_dirty {
+                            sync_due.reset(); // count the delay from the first unsynced record
+                        }
+                    }
                     Ok(Err(e)) => {
-                        tracing::warn!("cannot write the cache file {} ({e}); new results are kept in memory only", path.display());
+                        tracing::warn!("cannot write the cache file {} ({e}); new results are kept in memory only until a restart", path.display());
+                        give_up(&failed, &dropped, in_batch, &mut rx).await;
                         break;
                     }
                     Err(e) => {
-                        tracing::warn!("cache writer failed ({e}); new results are kept in memory only");
+                        tracing::warn!("cache writer failed ({e}); new results are kept in memory only until a restart");
+                        give_up(&failed, &dropped, in_batch, &mut rx).await;
                         break;
                     }
+                }
+                if closing {
+                    for ack in closers {
+                        let _ = ack.send(());
+                    }
+                    break;
                 }
             }
         });

@@ -99,7 +99,7 @@ async fn a_short_question_overtakes_long_documents_and_each_text_runs_alone() {
 #[tokio::test]
 async fn with_a_fast_lane_a_question_runs_beside_a_document_instead_of_waiting_for_it() {
     let mock = Mock::with_fast_lane(Duration::from_millis(300));
-    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { fast_lane_bytes: 40, ..Default::default() });
+    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { short_tokens: 8, ..Default::default() });
     let doc = format!("a long document {}", "with many more words ".repeat(5));
     let docs = tokio::spawn({
         let app = app.clone();
@@ -139,7 +139,7 @@ async fn several_fast_lanes_answer_questions_side_by_side_and_a_lone_question_us
 #[tokio::test]
 async fn waiting_questions_are_grouped_together_and_never_with_documents() {
     let mock = Mock::slow(Duration::from_millis(80));
-    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { fast_lane_bytes: 40, group_short: 8, group_long: 2, ..Default::default() });
+    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { short_tokens: 8, group_short: 8, group_long: 2, ..Default::default() });
     let doc = |i: usize| format!("a long document number {i} {}", "with many more words ".repeat(4));
     let first = tokio::spawn({
         let app = app.clone();
@@ -305,8 +305,8 @@ async fn too_long_is_refused_unless_truncation_is_asked_for() {
 }
 
 #[tokio::test]
-async fn a_too_long_text_does_not_fail_the_other_texts_in_its_batch() {
-    // slow enough that both requests land in the same backend call
+async fn a_too_long_text_is_refused_at_once_and_does_not_touch_other_requests() {
+    // batch mode with a long wait, so anything that reached the queue would share one backend call
     let mock = Mock::new();
     let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { batch: true, max_wait: Duration::from_millis(200), ..Default::default() });
     let long = vec!["word"; 30].join(" ");
@@ -314,14 +314,16 @@ async fn a_too_long_text_does_not_fail_the_other_texts_in_its_batch() {
         call(&app, "POST", "/embed", serde_json::json!({"inputs": ["fine", long]}), None),
         call(&app, "POST", "/embed", serde_json::json!({"inputs": ["another caller's text"]}), None),
     );
-    assert_eq!(mock.call_count.load(Ordering::SeqCst), 1, "both requests shared one backend call");
+    assert_eq!(mock.call_count.load(Ordering::SeqCst), 1, "one backend call, for the other caller's text only");
     assert_eq!(bad.0, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(bad.1["error"]["message"].as_str().unwrap().contains("input 1"), "{}", bad.1);
     assert_eq!(good.0, StatusCode::OK, "{}", good.1);
-    // the refusal was not cached, and the good text of the refused request was
+    // The refused request is refused whole and at once (the long text is found when it is tokenized, before anything waits
+    // for the model), so its other text was dropped with it: nothing was computed for a caller who had already been answered.
+    let texts: Vec<String> = mock.calls.lock().unwrap().iter().flat_map(|c| c.1.clone()).collect();
+    assert_eq!(texts, vec!["another caller's text".to_string()]);
     let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["fine"]}), None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(mock.call_count.load(Ordering::SeqCst), 1, "\"fine\" was answered from the cache");
 }
 
 #[tokio::test]
@@ -426,6 +428,146 @@ async fn a_full_queue_is_a_503_with_retry_after() {
     assert!(!rejected.is_empty(), "some of 12 simultaneous requests must be refused when the queue holds 1");
     assert!(rejected.iter().all(|r| r.headers().get("retry-after").is_some()));
     assert!(responses.iter().any(|r| r.status() == StatusCode::OK), "and some must still be served");
+}
+
+#[tokio::test]
+async fn an_overloaded_server_refuses_texts_that_arrive_one_by_one() {
+    // The model is busy and texts keep arriving one at a time (not all in one instant): once the few the server will
+    // consider and the queue are full, the rest must be refused, not collected without limit.
+    let mock = Mock::slow(Duration::from_millis(400));
+    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { queue_depth: 2, max_batch_size: 1, ..Default::default() });
+    let mut handles = Vec::new();
+    for i in 0..40 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": [format!("text {i}")]}), None).await.0 }));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let mut refused = 0;
+    for h in handles {
+        if tokio::time::timeout(Duration::from_secs(20), h).await.expect("no request may hang").unwrap() == StatusCode::SERVICE_UNAVAILABLE {
+            refused += 1;
+        }
+    }
+    // one running, two on the collector's list, two in the channel: 35 of the 40 are refused
+    assert!(refused >= 25, "only {refused} of 40 were refused");
+    // a refused text costs the server nothing: it is turned away before it is tokenized
+    let tokenized = mock.tokenize_count.load(Ordering::SeqCst);
+    assert!(tokenized <= 40 - refused, "{tokenized} texts were tokenized although {refused} of 40 were refused");
+    assert!(mock.call_count.load(Ordering::SeqCst) <= 12, "the model was asked for {} texts", mock.call_count.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn work_nobody_is_waiting_for_is_not_computed() {
+    let mock = Mock::slow(Duration::from_millis(300));
+    let app = app(mock.clone());
+    // the model starts on one text
+    let running = tokio::spawn({
+        let app = app.clone();
+        async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": ["text 0"]}), None).await.0 }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // five more callers arrive and then go away (disconnect) before their texts are started
+    let gone: Vec<_> = (1..6)
+        .map(|i| {
+            let app = app.clone();
+            tokio::spawn(async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": [format!("text {i}")]}), None).await.0 })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for h in &gone {
+        h.abort();
+    }
+    assert_eq!(running.await.unwrap(), StatusCode::OK);
+    // give the abandoned texts every chance to run
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(mock.call_count.load(Ordering::SeqCst), 1, "only the text someone was waiting for was computed");
+    // the same server is not left behind or confused: one of the abandoned texts, asked again, is computed now
+    let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["text 3"]}), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(mock.call_count.load(Ordering::SeqCst), 2);
+    let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["text 0"]}), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(mock.call_count.load(Ordering::SeqCst), 2, "and the text that did finish is in the cache");
+}
+
+#[tokio::test]
+async fn a_question_is_seen_at_once_however_many_documents_are_waiting() {
+    let mock = Mock::slow(Duration::from_millis(20));
+    let app = app_with(mock.clone(), RouterConfig::default(), EngineConfig { short_tokens: 8, ..Default::default() });
+    // an indexing job queues 200 documents; the model starts on the first
+    let docs = tokio::spawn({
+        let app = app.clone();
+        let inputs: Vec<String> = (0..200).map(|i| format!("document number {i} {}", "with many more words ".repeat(3))).collect();
+        async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": inputs}), None).await.0 }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["short question"]}), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let position = mock.calls.lock().unwrap().iter().position(|c| c.1[0] == "short question").unwrap();
+    assert!(position <= 3, "the question ran at position {position}: it waited behind documents");
+    assert_eq!(docs.await.unwrap(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_queue_is_ordered_by_tokens_not_by_bytes() {
+    let mock = Mock::slow(Duration::from_millis(60));
+    let app = app(mock.clone());
+    let busy = tokio::spawn({
+        let app = app.clone();
+        async move { call(&app, "POST", "/embed", serde_json::json!({"inputs": ["keeps the model busy"]}), None).await.0 }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // few tokens but many bytes, against many tokens but few bytes
+    let two_long_words = format!("{} {}", "x".repeat(300), "y".repeat(300));
+    let ten_short_words = "a b c d e f g h i j".to_string();
+    let (a, b) = tokio::join!(
+        call(&app, "POST", "/embed", serde_json::json!({"inputs": [ten_short_words.clone()]}), None),
+        call(&app, "POST", "/embed", serde_json::json!({"inputs": [two_long_words.clone()]}), None),
+    );
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(busy.await.unwrap(), StatusCode::OK);
+    let order: Vec<String> = mock.calls.lock().unwrap().iter().map(|c| c.1[0].clone()).collect();
+    assert_eq!(order[1], two_long_words, "two tokens go before ten, whatever their size in bytes");
+}
+
+#[tokio::test]
+async fn a_long_text_is_tokenized_off_the_request_and_still_answered() {
+    let mock = Mock::new();
+    let app = app(mock.clone());
+    // over 2048 bytes: tokenized in the background
+    let long = "word ".repeat(600);
+    let (s, body) = call(&app, "POST", "/embed", serde_json::json!({"inputs": [long.clone()]}), None).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "600 words do not fit and cutting was not allowed: {body}");
+    let reqs = (0..4).map(|_| call(&app, "POST", "/embed", serde_json::json!({"inputs": [long.clone()], "truncate": true}), None));
+    let results = futures::future::join_all(reqs).await;
+    assert!(results.iter().all(|(s, _)| *s == StatusCode::OK));
+    assert_eq!(mock.call_count.load(Ordering::SeqCst), 1, "four callers of the same long text share one computation");
+    assert_eq!(mock.tokenize_count.load(Ordering::SeqCst), 2, "and it was tokenized once for them (and once for the refused request)");
+}
+
+#[tokio::test]
+async fn the_same_new_text_asked_at_once_is_tokenized_once() {
+    let mock = Mock::slow(Duration::from_millis(100));
+    let app = app(mock.clone());
+    let reqs = (0..8).map(|_| call(&app, "POST", "/embed", serde_json::json!({"inputs": ["same short text"]}), None));
+    let results = futures::future::join_all(reqs).await;
+    assert!(results.iter().all(|(s, _)| *s == StatusCode::OK));
+    assert_eq!(mock.tokenize_count.load(Ordering::SeqCst), 1, "callers who join a text that is already on its way do no work of their own");
+}
+
+#[tokio::test]
+async fn a_tokenizer_crash_fails_that_text_and_does_not_leave_it_stuck() {
+    let mock = Mock::new();
+    let app = app(mock.clone());
+    for round in 0..2 {
+        // the second round would wait for the request timeout if the first had left the text marked as "on its way"
+        let (s, body) = tokio::time::timeout(Duration::from_secs(5), call(&app, "POST", "/embed", serde_json::json!({"inputs": ["a text with a TOKENIZER-BUG in it"]}), None))
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the request hung"));
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    }
+    let (s, _) = call(&app, "POST", "/embed", serde_json::json!({"inputs": ["a healthy text"]}), None).await;
+    assert_eq!(s, StatusCode::OK, "the server keeps working");
 }
 
 #[tokio::test]

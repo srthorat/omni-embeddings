@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 use async_trait::async_trait;
-use omni_embeddings::backend::{Backend, Embedded};
+use omni_embeddings::backend::{Backend, Embedded, Tokens};
+use std::collections::HashMap;
 use omni_embeddings::model::ModelSpec;
 use omni_embeddings::EmbedError;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +25,10 @@ pub struct Mock {
     pub lanes: usize,
     /// The lane each backend call ran in.
     pub lane_log: Mutex<Vec<usize>>,
+    /// Every text tokenized so far, by its tokens.
+    pub texts: Mutex<HashMap<Vec<u32>, String>>,
+    /// How many times the tokenizer was called.
+    pub tokenize_count: AtomicUsize,
 }
 
 impl Mock {
@@ -34,10 +39,10 @@ impl Mock {
         Self::with_fast_lanes(delay, 1)
     }
     pub fn with_fast_lanes(delay: Duration, fast: usize) -> Arc<Self> {
-        Arc::new(Self { spec: spec(), calls: Mutex::new(vec![]), call_count: AtomicUsize::new(0), fail: AtomicBool::new(false), panic: AtomicBool::new(false), delay, lanes: 1 + fast, lane_log: Mutex::new(vec![]) })
+        Arc::new(Self { spec: spec(), calls: Mutex::new(vec![]), call_count: AtomicUsize::new(0), fail: AtomicBool::new(false), panic: AtomicBool::new(false), delay, lanes: 1 + fast, lane_log: Mutex::new(vec![]), texts: Mutex::new(HashMap::new()), tokenize_count: AtomicUsize::new(0) })
     }
     pub fn slow(delay: Duration) -> Arc<Self> {
-        Arc::new(Self { spec: spec(), calls: Mutex::new(vec![]), call_count: AtomicUsize::new(0), fail: AtomicBool::new(false), panic: AtomicBool::new(false), delay, lanes: 1, lane_log: Mutex::new(vec![]) })
+        Arc::new(Self { spec: spec(), calls: Mutex::new(vec![]), call_count: AtomicUsize::new(0), fail: AtomicBool::new(false), panic: AtomicBool::new(false), delay, lanes: 1, lane_log: Mutex::new(vec![]), texts: Mutex::new(HashMap::new()), tokenize_count: AtomicUsize::new(0) })
     }
 }
 
@@ -46,14 +51,37 @@ pub fn vector_for(text: &str) -> Vec<f32> {
     (0..8).map(|i| ((h >> i) & 7) as f32 + 1.0 + i as f32).collect()
 }
 
+/// The mock's tokenizer: one token per word, at most `max_tokens` of them.
+fn word_ids(text: &str) -> Vec<u32> {
+    text.split_whitespace().map(|w| w.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))).collect()
+}
+
 #[async_trait]
 impl Backend for Mock {
     fn spec(&self) -> &ModelSpec {
         &self.spec
     }
-    async fn embed(&self, texts: Vec<String>, truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
+    fn tokenize(&self, text: &str, truncate: bool) -> Result<Tokens, EmbedError> {
+        self.tokenize_count.fetch_add(1, Ordering::SeqCst);
+        if text.contains("TOKENIZER-BUG") {
+            panic!("mock tokenizer panicked");
+        }
+        let mut ids = word_ids(text);
+        let words = ids.len();
+        if words > self.spec.max_tokens {
+            if !truncate {
+                return Err(EmbedError::TooLong(format!("{words} words is too long")));
+            }
+            ids.truncate(self.spec.max_tokens);
+        }
+        // remember the text, so `embed` can make its vector and the tests can see which texts were sent
+        self.texts.lock().unwrap().insert(ids.clone(), text.to_string());
+        Ok(Tokens { ids, truncated: words > self.spec.max_tokens })
+    }
+    async fn embed(&self, inputs: Vec<Tokens>) -> Result<Vec<Embedded>, EmbedError> {
         self.call_count.fetch_add(1, Ordering::SeqCst);
-        self.calls.lock().unwrap().push((truncate, texts.clone()));
+        let texts: Vec<String> = inputs.iter().map(|t| self.texts.lock().unwrap().get(&t.ids).cloned().unwrap_or_default()).collect();
+        self.calls.lock().unwrap().push((inputs.iter().any(|t| t.truncated), texts.clone()));
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
@@ -63,24 +91,14 @@ impl Backend for Mock {
         if self.fail.load(Ordering::SeqCst) {
             return Err(EmbedError::Backend("mock failure".into()));
         }
-        Ok(texts
-            .iter()
-            .map(|t| {
-                let words = t.split_whitespace().count();
-                if !truncate && words > 16 {
-                    Err(EmbedError::TooLong(format!("{words} words is too long")))
-                } else {
-                    Ok(Embedded { vector: vector_for(t), tokens: words.min(16), truncated: words > 16 })
-                }
-            })
-            .collect())
+        Ok(inputs.iter().zip(&texts).map(|(t, text)| Embedded { vector: vector_for(text), tokens: t.ids.len(), truncated: t.truncated }).collect())
     }
     fn lanes(&self) -> usize {
         self.lanes
     }
-    async fn embed_in_lane(&self, lane: usize, texts: Vec<String>, truncate: bool) -> Result<Vec<Result<Embedded, EmbedError>>, EmbedError> {
+    async fn embed_in_lane(&self, lane: usize, inputs: Vec<Tokens>) -> Result<Vec<Embedded>, EmbedError> {
         self.lane_log.lock().unwrap().push(lane);
-        self.embed(texts, truncate).await
+        self.embed(inputs).await
     }
     async fn ready(&self) -> Result<(), EmbedError> {
         if self.fail.load(Ordering::SeqCst) {
