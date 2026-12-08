@@ -59,19 +59,21 @@ Measure on your own machine before quoting these: on a busy laptop (Docker on an
 
 ### Four cores, against TEI 1.10 running the same int8 file
 
-Measured on an earlier build (before the last layer was trimmed and before questions were served in arrival order). Defaults on both sides, container pinned to 4 cores (Docker on an Apple M1 Pro), five alternating rounds, every text unique unless stated.
+The same VM and method, each container pinned to four physical cores, medians of five alternating rounds. The machine was lightly used by others during this run.
 
 | | Omni-Embeddings | TEI 1.10 |
 |---|---|---|
-| New query, one at a time (median) | 24.1 ms | 26.3 ms |
-| New queries, 4 callers at once | 48.2 /s | 45.1 /s |
-| New queries, 16 callers at once | 53.3 /s | 51.7 /s |
-| New passages (~90 words), batches of 24 | 8.4 /s | 9.3 /s |
-| A question asked while a bulk indexing job is running (median) | 64–108 ms | 764–802 ms |
-| The same query again | 2.0 ms | 19.2 ms |
-| Memory | 1.3 GB | 10.5 GB |
+| New question, one at a time (median) | 24 ms | 27 ms |
+| New questions, 4 callers at once | 40–41 /s | 35–36 /s |
+| New questions, 16 callers at once | 46–47 /s | 40–42 /s |
+| The same, 95th-percentile wait | 0.36–0.38 s | 0.40–0.43 s |
+| New passages (~90 words), batches of 24 | 8.3 /s | 8.4 /s |
+| A question asked while a bulk indexing job is running (median) | 52–55 ms | 760–770 ms |
+| Passages indexed meanwhile | 8.0–8.1 /s | 8.3–8.4 /s |
+| The same question again | 0.9 ms | 20 ms |
+| Memory | 1.3 GB | 10.4 GB |
 
-With several threads the runtime's worker threads are kept awake between the steps of an inference (`--no-spin` turns that off), and questions that are waiting together run as one batch. Bulk indexing is about 10% behind TEI here: a passage takes about 114 ms in this server's ONNX Runtime build and about 107 ms in TEI's; the server itself adds nothing measurable (0.03 ms between one passage and the next).
+With several threads the runtime's worker threads are kept awake between the steps of an inference (`--no-spin` turns that off), and questions that are waiting together run as one batch. Bulk indexing is level with TEI here, not ahead.
 
 Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hinglish: top-1 70%, top-3 95%, top-5 98%. Against the fp32 PyTorch reference, int8 vectors have cosine ≥ 0.98.
 
