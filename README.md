@@ -77,6 +77,35 @@ With several threads the runtime's worker threads are kept awake between the ste
 
 Quality, on a 60-question Waaree Solar knowledge-base set including Hindi and Hinglish: top-1 70%, top-3 95%, top-5 98%. Against the fp32 PyTorch reference, int8 vectors have cosine ≥ 0.98.
 
+### Other models measured (not built in)
+
+Omni serves bge-m3 only. These are timings of the raw model files, taken to decide which other models are worth adding: Python ONNX Runtime 1.23.2 on one CPU of the same VM, the same texts, one run each, with each model's required prefix included. The prefix is why the same question is 13 tokens for bge-m3, 19 for EmbeddingGemma, 21 for nomic-embed-text and 30 for Harrier.
+
+| Model file | Languages | Dimensions | Size | Question, 1 CPU | Passage, 1 CPU |
+|---|---|---|---|---|---|
+| bge-m3 int8 (the model Omni serves) | 100+ | 1024 | 568 MB | 60 ms | 399 ms |
+| EmbeddingGemma 300m, full precision | 100+ | 768 | 1.23 GB | 59 ms | 179 ms |
+| EmbeddingGemma 300m, int8 | | | 309 MB | 185 ms | 307 ms |
+| EmbeddingGemma 2, full precision | 100+ | 768 | 1.08 GB | 80 ms | 263 ms |
+| EmbeddingGemma 2, 4-bit | | | 174 MB | 109 ms | 297 ms |
+| EmbeddingGemma 2, int8 | | | 314 MB | 471 ms | 692 ms |
+| Harrier OSS v1 270m, full precision | multilingual | 640 | 1.11 GB | 71 ms | 172 ms |
+| Harrier OSS v1 270m, 4-bit | | | 206 MB | 91 ms | 188 ms |
+| Harrier OSS v1 270m, int8 | | | 344 MB | 341 ms | 448 ms |
+| nomic-embed-text-v1, full precision | English | 768 | 548 MB | 64 ms | 198 ms |
+| nomic-embed-text-v1, int8 | | | 138 MB | 36 ms | 141 ms |
+| nomic-embed-text-v1.5, full precision | English | 768 | 547 MB | 63 ms | 197 ms |
+| nomic-embed-text-v1.5, int8 | | | 137 MB | 35 ms | 137 ms |
+
+Files: [onnx-community/embeddinggemma-300m-ONNX](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), [onnx-community/embeddinggemma-2-ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX) (text model only, with its image, video and audio inputs left empty), [onnx-community/harrier-oss-v1-270m-ONNX](https://huggingface.co/onnx-community/harrier-oss-v1-270m-ONNX) (from [microsoft/harrier-oss-v1-270m](https://huggingface.co/microsoft/harrier-oss-v1-270m)), [nomic-ai/nomic-embed-text-v1](https://huggingface.co/nomic-ai/nomic-embed-text-v1) and [nomic-ai/nomic-embed-text-v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5).
+
+- **The Gemma-based models (EmbeddingGemma 300m, EmbeddingGemma 2, Harrier) are only fast at full precision.** Their int8 files are smaller but three to eight times slower on a CPU; the 4-bit files are in between. At full precision they take about as long as bge-m3 int8 for a question (59–80 ms against 60 ms) and about half as long for a passage, and the file is about twice the size.
+- **EmbeddingGemma 300m** (Gemma terms of use) and **EmbeddingGemma 2** (Apache-2.0): 768 dimensions that can be shortened to 512, 256 or 128 (Matryoshka), different prefixes for queries and documents. EmbeddingGemma 2 also embeds images, audio and video, which were not tested.
+- **Harrier OSS v1 270m** (MIT): 640 dimensions, the vector is the last token's output, and a query carries a one-sentence instruction in front, which is most of its 30 tokens; documents have no prefix.
+- **nomic-embed-text v1 and v1.5** (Apache-2.0, 8192-token context, `search_query: ` / `search_document: ` prefixes; v1.5 can be shortened) are the fastest: int8 takes about 35 ms for a question, a little over half of bge-m3's time, and about a third of its time for a passage. They are English models: their model cards list English only, so they are not a replacement for bge-m3 on Hindi, Hinglish or other languages.
+
+For none of these models have memory use or retrieval quality on the question set above been measured.
+
 ## Options
 
 | Flag / env | Default | |
